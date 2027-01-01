@@ -7,6 +7,14 @@ const openPodcast = async (page: import('@playwright/test').Page, query = 'podca
   await page.getByRole('button', { name: 'A conversation about learning', exact: false }).click();
 };
 
+const transcriptDropdown = (page: import('@playwright/test').Page) => page.locator('details.study-podcast-transcript');
+
+const openTranscript = async (page: import('@playwright/test').Page) => {
+  const dropdown = transcriptDropdown(page);
+  await dropdown.locator('> summary').click();
+  await expect(dropdown).toHaveAttribute('open', '');
+};
+
 test('podcast transcript parsing extracts speaker turns and maps voices', () => {
   const parsed = buildPodcastTranscript({
     transcript: 'Host: Welcome back.\nGuest: Thanks for having me.\n**Host:** Let us begin.',
@@ -56,7 +64,8 @@ test('podcast studio maps voices, previews, tracks progress and exports MP3', as
   await expect(hostVoice).toHaveValue('narrator-us');
   await expect(guestVoice).toHaveValue('guest-uk');
 
-  // Speaker-colored turns come from the parsed transcript.
+  // Speaker-colored turns come from the parsed transcript, shown once the dropdown is opened.
+  await openTranscript(page);
   const turns = page.locator('.study-podcast-turn');
   await expect(turns).toHaveCount(3);
   await expect(turns.first()).toContainText('Host');
@@ -196,4 +205,113 @@ test('podcast studio shows on-demand voice download progress and refreshes statu
     (window as any).fixtureCalls.filter((call: any) => call.command === 'get_podcast_tts_status').length,
   )).toBeGreaterThan(before);
   await expect(page.locator('.study-tts-badge')).toHaveText('Ready · Chatterbox-Nano 110M (Local)');
+});
+
+test('podcast transcript dropdown is closed at first and shows the turn count', async ({ page }) => {
+  await openPodcast(page, 'podcastStudio');
+  const dropdown = transcriptDropdown(page);
+  await expect(dropdown).toBeVisible();
+  await expect(dropdown).not.toHaveAttribute('open', '');
+  await expect(dropdown.locator('> summary')).toContainText('Transcript');
+  await expect(dropdown.locator('> summary')).toContainText('3 turns');
+  await expect(page.getByRole('region', { name: 'Podcast transcript turns' })).toHaveCount(0);
+  await expect(page.locator('.study-podcast-turn')).toHaveCount(0);
+});
+
+test('podcast transcript dropdown opens and closes by mouse and keyboard', async ({ page }) => {
+  await openPodcast(page, 'podcastStudio');
+  const dropdown = transcriptDropdown(page);
+  const summary = dropdown.locator('> summary');
+  const turns = page.locator('.study-podcast-turn');
+
+  await summary.click();
+  await expect(dropdown).toHaveAttribute('open', '');
+  await expect(turns).toHaveCount(3);
+  await expect(page.getByRole('region', { name: 'Podcast transcript turns' })).toBeVisible();
+  expect(await turns.first().locator('p').evaluate(el => getComputedStyle(el).marginTop)).toBe('0px');
+  await summary.click();
+  await expect(dropdown).not.toHaveAttribute('open', '');
+  await expect(turns).toHaveCount(0);
+
+  await summary.focus();
+  await expect(summary).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(dropdown).toHaveAttribute('open', '');
+  await expect(turns).toHaveCount(3);
+  await page.keyboard.press('Space');
+  await expect(dropdown).not.toHaveAttribute('open', '');
+});
+
+test('an opened podcast transcript stays open through generation progress', async ({ page }) => {
+  await openPodcast(page, 'podcastStudio&podcastManual');
+  await openTranscript(page);
+  await page.getByRole('button', { name: 'Generate Podcast Audio' }).click();
+  await expect(page.getByText('Synthesizing podcast segment 1 of 3', { exact: true })).toBeVisible();
+  await page.evaluate(() => (window as any).fixturePodcastProgress(2, 3));
+  await expect(page.getByText('Synthesizing podcast segment 2 of 3', { exact: true })).toBeVisible();
+  await expect(transcriptDropdown(page)).toHaveAttribute('open', '');
+  await expect(page.locator('.study-podcast-turn')).toHaveCount(3);
+
+  await page.evaluate(() => (window as any).fixtureFinishPodcast());
+  await expect(page.getByText(/Podcast audio ready/).first()).toBeVisible();
+  await expect(transcriptDropdown(page)).toHaveAttribute('open', '');
+});
+
+test('a long podcast transcript scrolls inside a capped list', async ({ page }) => {
+  await openPodcast(page, 'podcastLong');
+  await openTranscript(page);
+  const summary = transcriptDropdown(page).locator('> summary');
+  await expect(summary).toContainText('100 turns');
+  const list = page.getByRole('region', { name: 'Podcast transcript turns' });
+  await expect(page.locator('.study-podcast-turn')).toHaveCount(100);
+  await expect(list).toHaveAttribute('tabindex', '0');
+
+  const box = await list.boundingBox();
+  const viewport = page.viewportSize();
+  expect(box).not.toBeNull();
+  expect(box!.height).toBeLessThanOrEqual(520);
+  expect(box!.height).toBeLessThanOrEqual((viewport?.height ?? 720) * 0.6 + 1);
+  const overflow = await list.evaluate((el: HTMLElement) => ({
+    scrollable: el.scrollHeight > el.clientHeight,
+    overscroll: getComputedStyle(el).overscrollBehaviorY,
+  }));
+  expect(overflow.scrollable).toBe(true);
+  expect(overflow.overscroll).toBe('contain');
+  await list.focus();
+  await page.keyboard.press('PageDown');
+  await expect.poll(() => list.evaluate((el: HTMLElement) => el.scrollTop)).toBeGreaterThan(0);
+});
+
+test('an opened podcast transcript does not scroll the page sideways at 320 px', async ({ page }) => {
+  await openPodcast(page, 'podcastLong');
+  await page.setViewportSize({ width: 320, height: 700 });
+  await openTranscript(page);
+  await expect(page.locator('.study-podcast-turn')).toHaveCount(100);
+  const widths = await page.evaluate(() => ({
+    scroll: document.documentElement.scrollWidth,
+    client: document.documentElement.clientWidth,
+  }));
+  expect(widths.scroll).toBeLessThanOrEqual(widths.client);
+});
+
+test('a podcast without transcript text shows the message and no dropdown', async ({ page }) => {
+  await openPodcast(page, 'podcastStudio&podcastEmpty');
+  await expect(page.getByText('This episode has no transcript text yet.', { exact: true })).toBeVisible();
+  await expect(transcriptDropdown(page)).toHaveCount(0);
+});
+
+test('an opened podcast transcript stays open when switching tabs and coming back to the material', async ({ page }) => {
+  await openPodcast(page, 'podcastStudio');
+  await openTranscript(page);
+  await page.setViewportSize({ width: 420, height: 850 });
+  await page.getByRole('button', { name: 'Chat', exact: true }).click();
+  await page.getByRole('button', { name: 'Tools', exact: true }).first().click();
+  await expect(transcriptDropdown(page)).toHaveAttribute('open', '');
+  await expect(page.locator('.study-podcast-turn')).toHaveCount(3);
+
+  // Leaving the material for the studio list and reopening it keeps the dropdown open too.
+  await page.locator('.study-viewer-back').getByRole('button', { name: 'Tools', exact: true }).click();
+  await page.getByRole('button', { name: 'A conversation about learning', exact: false }).click();
+  await expect(transcriptDropdown(page)).toHaveAttribute('open', '');
+  await expect(page.locator('.study-podcast-turn')).toHaveCount(3);
 });

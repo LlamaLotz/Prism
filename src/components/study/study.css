@@ -1543,8 +1543,45 @@ html .study-workspace .study-podcast-generate { min-height: 34px; }
 }
 .study-podcast-turn .study-podcast-speaker { display: block; margin-bottom: 2px; font-size: 12px; font-weight: 700; color: var(--nb-text); }
 .study-workspace .study-podcast-turn p { margin: 0; font-size: 13px; line-height: 1.55; color: var(--nb-text); white-space: pre-wrap; overflow-wrap: anywhere; }
-.study-podcast-transcript summary { font-size: 12px; color: var(--nb-secondary); }
-.study-workspace .study-podcast-transcript p { margin: 6px 0 0; }
+.study-podcast-transcript { min-width: 0; border-top: 1px solid var(--nb-border); padding-top: 8px; }
+.study-podcast-transcript > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--nb-text);
+  cursor: pointer;
+  list-style: none;
+  border-radius: var(--nb-radius-sm);
+}
+.study-podcast-transcript > summary::-webkit-details-marker { display: none; }
+.study-podcast-transcript > summary::before {
+  content: '';
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin: 0 2px 0 4px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 120ms ease;
+}
+.study-podcast-transcript[open] > summary::before { transform: rotate(45deg); }
+.study-podcast-transcript > summary:focus-visible { outline: 2px solid var(--nb-focus); outline-offset: 2px; }
+.study-podcast-transcript-count { margin-left: auto; font-weight: 400; color: var(--nb-secondary); }
+.study-podcast-transcript .study-podcast-turns {
+  max-height: min(60vh, 520px);
+  margin-top: 8px;
+  padding: 2px 6px 2px 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: var(--nb-radius-sm);
+}
+.study-podcast-transcript .study-podcast-turns:focus-visible { outline: 2px solid var(--nb-focus); outline-offset: 2px; }
+.study-workspace .study-podcast-transcript > p { margin: 6px 0 0; }
 .study-assistant { padding: 10px; }
 .study-assistant > .study-toolbar { flex-shrink: 0; }
 .study-assistant > .study-toolbar > button { white-space: normal; }
