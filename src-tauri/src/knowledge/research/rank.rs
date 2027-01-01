@@ -136,6 +136,55 @@ fn pieces(text: &str) -> Vec<&str> {
     out
 }
 
+/// The same words, whole or nearly whole: services often send one passage
+/// twice, cut a little differently.
+pub(crate) fn same_passage(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<String>, Vec<String>) = (words(a).collect(), words(b).collect());
+    let (short, long) = if a.len() <= b.len() { (&a, &b) } else { (&b, &a) };
+    if short.is_empty() {
+        return long.is_empty();
+    }
+    let joined = |words: &[String]| format!(" {} ", words.join(" "));
+    if short.len() * 10 >= long.len() * 6 && joined(long).contains(&joined(short)) {
+        return true;
+    }
+    let short: HashSet<&String> = short.iter().collect();
+    let long: HashSet<&String> = long.iter().collect();
+    short.intersection(&long).count() * 10 >= short.union(&long).count() * 9
+}
+
+/// A passage as a person reads it: no table pipes and rules, heading marks,
+/// bullets, emphasis or link syntax. The model gets the original.
+pub(crate) fn plain_text(text: &str) -> String {
+    static LINK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let link = LINK.get_or_init(|| {
+        regex::Regex::new(r"!?\[([^\[\]]*)\]\((?:[^()]|\([^()]*\))*\)").expect("valid pattern")
+    });
+    let linked = link.replace_all(text, "$1");
+    let mut out: Vec<String> = Vec::new();
+    for line in linked.lines() {
+        let line = line
+            .trim()
+            .trim_start_matches(|c: char| "#>-*+\u{2022}\u{2192} \t".contains(c));
+        let cells: Vec<&str> = line
+            .split('|')
+            .map(str::trim)
+            .filter(|cell| !cell.chars().all(|c| "-: ".contains(c)))
+            .collect();
+        let line = cells.join(" \u{b7} ");
+        let line = line
+            .replace("**", "")
+            .replace("__", "")
+            .replace("[...]", " ")
+            .replace(['`', '\\'], "");
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !line.is_empty() && line != "..." {
+            out.push(line);
+        }
+    }
+    out.join(" ")
+}
+
 /// The `count` pieces that mention the most terms and figures, in text order.
 pub(crate) fn best_passages(texts: &[String], terms: &[String], count: usize) -> Vec<String> {
     let mut scored: Vec<(usize, usize, &str)> = texts
@@ -151,7 +200,17 @@ pub(crate) fn best_passages(texts: &[String], terms: &[String], count: usize) ->
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    scored.truncate(count);
+    let mut chosen: Vec<(usize, usize, &str)> = Vec::new();
+    // A page that repeats itself is not compared piece by piece to its end.
+    for candidate in scored.into_iter().take(count * 8) {
+        if chosen.len() == count {
+            break;
+        }
+        if !chosen.iter().any(|(_, _, piece)| same_passage(piece, candidate.2)) {
+            chosen.push(candidate);
+        }
+    }
+    let mut scored = chosen;
     scored.sort_by_key(|(_, at, _)| *at);
     scored.into_iter().map(|(_, _, piece)| piece.to_string()).collect()
 }
@@ -193,8 +252,12 @@ impl Pool {
                 entry.published = hit.published;
             }
             for passage in hit.passages {
-                if entry.excerpts.len() < MAX_EXCERPTS && !entry.excerpts.contains(&passage) {
-                    entry.excerpts.push(passage);
+                match entry.excerpts.iter().position(|kept| same_passage(kept, &passage)) {
+                    // The longer of two near copies says more.
+                    Some(at) if passage.len() > entry.excerpts[at].len() => entry.excerpts[at] = passage,
+                    Some(_) => {}
+                    None if entry.excerpts.len() < MAX_EXCERPTS => entry.excerpts.push(passage),
+                    None => {}
                 }
             }
         }
@@ -574,6 +637,29 @@ mod tests {
         assert_eq!(passages.len(), 3);
         assert!(passages.iter().all(|p| p.chars().count() <= 500 && text.contains(p.as_str())));
         assert!(passages.iter().any(|p| p.contains("66%")));
+    }
+
+    #[test]
+    fn near_identical_passages_of_one_page_are_given_once() {
+        let passage = "Home batteries store solar power for the evening and cover short outages in most homes.";
+        let mut pool = Pool::default();
+        for text in [passage.to_string(), format!("## {passage}"), passage.replace("most homes.", "most homes today.")] {
+            pool.add(vec![found("https://a.example/x", "Batteries", &text)], 1.0);
+        }
+        assert_eq!(pool.entries[0].excerpts.len(), 1);
+        let copies = vec![passage.to_string(), passage.to_uppercase(), passage.to_string()];
+        assert_eq!(best_passages(&copies, &term_list("home batteries"), 3).len(), 1);
+        assert!(!same_passage(passage, "A different sentence about pumps and their yearly service."));
+    }
+
+    #[test]
+    fn a_shown_passage_has_no_markdown_left() {
+        let raw = "## 2. Powerwall\n| Pick | Battery |\n| --- | :--: |\n| Best | [Powerwall 3](https://t.example) |\n- \u{2192} **13.5 kWh** usable\n![x](https://i.example/a.png)";
+        assert_eq!(
+            plain_text(raw),
+            "2. Powerwall Pick \u{b7} Battery Best \u{b7} Powerwall 3 13.5 kWh usable x"
+        );
+        assert_eq!(plain_text("| Pick | Battery | --- |"), "Pick \u{b7} Battery");
     }
 
     /// `cargo test --lib ranking_120 -- --ignored --nocapture`

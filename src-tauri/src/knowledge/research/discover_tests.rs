@@ -130,7 +130,21 @@ fn rows(prefix: &str, count: usize) -> String {
             (
                 format!("https://{prefix}{i}.example/page"),
                 format!("Coral reef restoration {prefix} {i}"),
-                format!("Coral reef restoration outplanted {i}00 corals in 2026 with {prefix} methods. ").repeat(10),
+                // Sentences that differ: repeated text is given to the model once.
+                [
+                    "nursery fragments survived the warm summer",
+                    "larval seeding settled on ceramic tiles",
+                    "herbivore protection limited algae growth",
+                    "divers measured bleaching along shallow transects",
+                    "community wardens patrolled protected lagoons",
+                    "genetic screening picked heat tolerant colonies",
+                    "artificial frames stabilised loose rubble",
+                    "water quality work reduced sediment runoff",
+                    "funding covered boats, training and monitoring",
+                    "acoustic playback attracted juvenile fish",
+                ]
+                .map(|work| format!("Bay{i} reef{i} restoration outplanted {i}00 corals in 2026 with {prefix} methods while {work}. "))
+                .concat(),
             )
         })
         .collect();
@@ -241,9 +255,62 @@ fn a_deep_run_searches_the_gaps_and_stops_when_nothing_is_new() {
         vec![reply(200, rows("a", 10)), reply(200, rows("b", 10)), reply(200, rows("c", 10))],
     );
     outcome.unwrap();
-    assert_eq!(parallel.calls(), 4);
+    assert_eq!(parallel.calls(), 6);
     assert_eq!(env.calls(), 3, "plan, one round of gaps, answer");
     assert!(session.queries.contains(&"coral restoration costs".to_string()));
+}
+
+#[test]
+fn a_deep_run_searches_on_when_the_model_names_no_gap() {
+    let none = r#"{"queries":[]}"#;
+    let repeated = r#"{"queries":[{"q":"what restores coral reefs in 2026?"}]}"#;
+    for gaps in [none, repeated, "not json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Fixture::new(Script {
+            plan: Some(PLAN.into()),
+            gaps: vec![gaps.into(), none.into()],
+            answer: REPLY.into(),
+            ..Script::default()
+        });
+        let mut session = session("deep");
+        let (outcome, _) = run_with(
+            &env,
+            &mut session,
+            inputs(dir.path()),
+            vec![
+                reply(200, rows("a", 5)),
+                reply(200, rows("b", 5)),
+                reply(200, rows("c", 5)),
+                reply(200, rows("d", 5)),
+            ],
+        );
+        outcome.unwrap();
+        for angle in ["evidence against", "latest data 2026", "official statistics"] {
+            assert!(session.queries.iter().any(|q| q.contains(angle)), "{gaps}: {:?}", session.queries);
+        }
+        assert!(env.calls() <= 5);
+        // Pages are read although their passages are long enough.
+        assert!(session.stats.read > 6, "read {}", session.stats.read);
+        assert_eq!(session.stats.kept, session.candidates.len());
+    }
+}
+
+#[test]
+fn gap_searches_are_new_and_bounded() {
+    let query = |text: &str| Query { text: text.into(), kind: Kind::Web };
+    let used = vec!["how do rust async runtimes work?".to_string()];
+    let named = vec![
+        query("tokio work stealing"),
+        query("Tokio work stealing"),
+        query("how do rust async runtimes work?"),
+    ];
+    let filled = gap_queries(named, "how do rust async runtimes work?", 2026, &used, 3);
+    assert_eq!(filled.len(), 3);
+    assert_eq!(filled[0].text, "tokio work stealing");
+    assert!(filled.iter().all(|q| q.text != used[0] && q.text.chars().count() <= 240));
+    let many = (0..9).map(|i| query(&format!("q{i}"))).collect();
+    assert_eq!(gap_queries(many, "rust", 2026, &used, 3).len(), 5);
+    assert!(gap_queries(Vec::new(), "rust", 2026, &used, 0).is_empty());
 }
 
 #[test]
@@ -406,6 +473,7 @@ fn a_follow_up_keeps_old_numbers_and_goes_on_after_them() {
     let mut follow = inputs(dir.path());
     follow.earlier = Some(Earlier {
         question: "What restores coral reefs?".into(),
+        topic: "What restores coral reefs?".into(),
         answer: "Gardening [7].".into(),
         private: false,
         sources: vec![Entry {
@@ -422,7 +490,8 @@ fn a_follow_up_keeps_old_numbers_and_goes_on_after_them() {
     });
     let (outcome, _) = run_with(&env, &mut session, follow, vec![reply(200, rows("a", 3))]);
     outcome.unwrap();
-    assert!(session.queries[1].starts_with("What restores coral reefs?"));
+    assert_eq!(session.queries[0], "What does it cost? What restores coral reefs?");
+    assert!(!session.queries.iter().any(|q| q == "What does it cost?"));
     let mut numbers: Vec<u32> = session.candidates.iter().map(|c| c.n.unwrap()).collect();
     numbers.sort_unstable();
     assert_eq!(numbers, vec![7, 13, 14, 15]);
@@ -438,6 +507,7 @@ fn a_private_earlier_answer_is_kept_from_planning_and_gap_searches() {
         let mut follow = inputs(dir.path());
         follow.earlier = Some(Earlier {
             question: "What restores coral reefs?".into(),
+        topic: "What restores coral reefs?".into(),
             answer: "My notes say zebrafish [1].".into(),
             private,
             sources: vec![Entry {

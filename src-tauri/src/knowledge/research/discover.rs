@@ -20,7 +20,8 @@ const TICK: Duration = Duration::from_millis(100);
 const PLANNING_LIMIT: Duration = Duration::from_secs(20);
 const GAP_LIMIT: Duration = Duration::from_secs(40);
 const READ_LIMIT: Duration = Duration::from_secs(8);
-const READS_AT_ONCE: usize = 6;
+// Each page in flight holds up to 2 MB until the one parser takes it.
+const READS_AT_ONCE: usize = 3;
 const MAX_PAGE_CHARS: usize = 60_000;
 const NOTHING_FOUND: &str = "No search service returned anything. Check your internet connection, or add an Exa key or your own SearXNG server address in Settings.";
 
@@ -51,6 +52,8 @@ pub(crate) trait Env {
 /// What a follow-up takes over from the session before it.
 pub(crate) struct Earlier {
     pub question: String,
+    /// The subject of the chain of questions, for searches.
+    pub topic: String,
     pub answer: String,
     /// Notebook sources took part somewhere before this follow-up, so the
     /// answer and the reused sources may hold private text. Only the answer
@@ -170,20 +173,34 @@ fn unused(queries: Vec<Query>, used: &[String], limit: usize) -> Vec<Query> {
         .collect()
 }
 
-fn deep_heuristic_queries(query: &str, titles: &[&str], used: &[String]) -> Vec<Query> {
-    let base = term_list(query).into_iter().take(3).collect::<Vec<_>>().join(" ");
-    let follow = titles
-        .iter()
-        .take(6)
-        .filter_map(|title| {
-            let words = term_list(title).into_iter().take(3).collect::<Vec<_>>().join(" ");
-            (!words.is_empty()).then(|| Query {
-                text: clean_query(&format!("{base} {words}")),
-                kind: Kind::Web,
-            })
-        })
+/// A first gap round always searches at least this much that is new.
+const GAP_QUERIES: usize = 3;
+
+/// The model's gap searches, made up to `at_least` with angles every subject
+/// has: what speaks against it, the latest data, primary sources.
+fn gap_queries(model: Vec<Query>, subject: &str, year: i64, used: &[String], at_least: usize) -> Vec<Query> {
+    let mut out = unused(model, used, 5);
+    if out.len() >= at_least {
+        return out;
+    }
+    let year_word = year.to_string();
+    let keywords = term_list(subject).into_iter().filter(|term| *term != year_word).take(6).collect::<Vec<_>>().join(" ");
+    let keywords = if keywords.is_empty() { subject.to_string() } else { keywords };
+    let angles = [
+        ("criticism limitations evidence against".to_string(), Kind::Web),
+        (format!("latest data {year}"), Kind::News),
+        ("official statistics primary source".to_string(), Kind::Web),
+        ("systematic review comparison".to_string(), Kind::Scholarly),
+    ];
+    let mut taken: Vec<String> = used.to_vec();
+    taken.extend(out.iter().map(|query| query.text.clone()));
+    let more = angles
+        .into_iter()
+        .map(|(angle, kind)| Query { text: clean_query(&format!("{keywords} {angle}")), kind })
         .collect();
-    unused(follow, used, 3)
+    let missing = at_least - out.len();
+    out.extend(unused(more, &taken, missing));
+    out
 }
 
 fn message(role: &str, content: String) -> Message {
@@ -256,8 +273,18 @@ fn why(relevance: &Relevance) -> String {
 }
 
 fn candidate(entry: &Entry, terms: &[String]) -> Candidate {
-    let passages = entry.passages(terms);
-    let text = entry.full.as_deref().or(passages.first().map(String::as_str)).unwrap_or_default();
+    // Shown to a person: plain words. The model keeps the original.
+    let passages: Vec<String> = entry
+        .passages(terms)
+        .iter()
+        .map(|passage| rank::plain_text(passage))
+        .filter(|passage| !passage.is_empty())
+        .collect();
+    let text = match (passages.first(), &entry.full) {
+        (Some(passage), _) => passage.clone(),
+        (None, Some(full)) => rank::plain_text(&full.chars().take(2_000).collect::<String>()),
+        (None, None) => String::new(),
+    };
     let mut why = why(&entry.relevance);
     if entry.notebook {
         why = format!("Selected notebook source. {why}");
@@ -267,7 +294,7 @@ fn candidate(entry: &Entry, terms: &[String]) -> Candidate {
         title: entry.title.clone(),
         url: entry.url.clone(),
         domain: entry.domain.clone(),
-        snippet: snippet(passages.first().map(String::as_str).unwrap_or(text)),
+        snippet: snippet(&text),
         extracted_chars: entry.full.as_ref().map_or_else(|| entry.passage_chars(), |full| full.chars().count()),
         relevance: entry.relevance.clone(),
         duplicate_of: entry.duplicate_of.clone(),
@@ -299,6 +326,8 @@ struct Run<'a, E: Env> {
     env: &'a E,
     session: &'a mut ResearchSession,
     inputs: Inputs,
+    /// The question as it can be searched and ranked on its own.
+    subject: String,
     services: Services,
     pool: Pool,
     terms: Vec<String>,
@@ -379,7 +408,7 @@ impl<E: Env> Run<'_, E> {
         let order = rank::rank(
             &mut self.pool.entries,
             &rank::Question {
-                text: &self.session.query,
+                text: &self.subject,
                 context: &self.inputs.context,
                 year: self.inputs.year,
                 meaning: Some(&self.meaning),
@@ -446,14 +475,10 @@ impl<E: Env> Run<'_, E> {
     /// Searches the question at once while the model plans further queries.
     async fn first_searches(&mut self) -> Result<Vec<Query>, String> {
         let question = clean_query(&self.session.query);
-        let kind = if looks_scholarly(&question) { Kind::Scholarly } else { Kind::Reference };
-        let mut literal = vec![Query { text: question.clone(), kind }];
-        if let Some(earlier) = &self.inputs.earlier {
-            // "What does it cost?" finds nothing on its own.
-            let text = clean_query(&format!("{} {}", earlier.question, question));
-            literal.push(Query { text, kind: Kind::Web });
-        }
-        self.session.queries = literal.iter().map(|query| query.text.clone()).collect();
+        let subject = self.subject.clone();
+        let kind = if looks_scholarly(&subject) { Kind::Scholarly } else { Kind::Reference };
+        let literal = vec![Query { text: subject.clone(), kind }];
+        self.session.queries = vec![subject.clone()];
         let messages = plan_messages(&question, &self.inputs.today, self.inputs.earlier.as_ref());
         let payload = self.phase_payload(None);
         let env = self.env;
@@ -465,7 +490,7 @@ impl<E: Env> Run<'_, E> {
             env.emit("research-phase", payload);
         };
         let mut planner = std::pin::pin!(tokio::time::timeout(PLANNING_LIMIT, env.model(messages, None, &report)));
-        let mut round = self.services.search(&literal, &question);
+        let mut round = self.services.search(&literal, &subject);
         let (mut searching, mut planning) = (true, true);
         let mut planned = Vec::new();
         while searching || planning {
@@ -491,24 +516,35 @@ impl<E: Env> Run<'_, E> {
             }
         }
         if planned.is_empty() {
-            planned = heuristic_queries(&question, self.inputs.year)
+            planned = heuristic_queries(&subject, self.inputs.year)
                 .into_iter()
                 .map(|text| Query { text, kind: Kind::Web })
                 .collect();
         }
-        Ok(unused(planned, &self.session.queries, 5))
+        // "What does it cost?" alone is never searched.
+        let mut used = self.session.queries.clone();
+        used.push(question);
+        Ok(unused(planned, &used, 5))
     }
 
-    /// Downloads the best pages whose passages say too little.
-    async fn read_thin(&mut self, budget: &mut usize) -> Result<(), String> {
+    /// Downloads the best pages whose passages say too little; in Deep, the
+    /// best of the others too. At most `most` of the run's `budget`.
+    async fn read_pages(&mut self, budget: &mut usize, most: usize) -> Result<(), String> {
         let window = if self.deep() { 45 } else { 24 };
-        let targets: Vec<usize> = self
-            .order()
-            .into_iter()
-            .take(window)
-            .filter(|&at| self.pool.entries[at].thin() && self.pool.entries[at].duplicate_of.is_none())
-            .take(*budget)
-            .collect();
+        let most = most.min(*budget);
+        let order = self.order();
+        let readable = |at: &usize| {
+            let entry = &self.pool.entries[*at];
+            !entry.notebook && entry.full.is_none() && entry.duplicate_of.is_none()
+        };
+        let best: Vec<usize> = order.into_iter().take(window).filter(readable).collect();
+        let mut targets: Vec<usize> =
+            best.iter().copied().filter(|&at| self.pool.entries[at].thin()).take(most).collect();
+        if self.deep() {
+            let more = best.iter().copied().filter(|at| !self.pool.entries[*at].thin());
+            let missing = most - targets.len();
+            targets.extend(more.take(missing));
+        }
         if targets.is_empty() {
             return Ok(());
         }
@@ -571,11 +607,11 @@ impl<E: Env> Run<'_, E> {
         self.read += 1;
     }
 
-    fn best_found(&mut self) -> (String, Vec<String>) {
+    fn best_found(&mut self) -> String {
         let order = self.order();
         let private = self.inputs.earlier.as_ref().is_some_and(|earlier| earlier.private);
         let mut found = String::new();
-        let mut titles = Vec::new();
+        let mut listed = 0;
         for at in order {
             let entry = &self.pool.entries[at];
             // Notebook text must not shape a search query.
@@ -589,40 +625,38 @@ impl<E: Env> Run<'_, E> {
                 entry.domain,
                 passage.chars().take(300).collect::<String>().replace('\n', " ")
             ));
-            titles.push(entry.title.clone());
-            if titles.len() >= 14 {
+            listed += 1;
+            if listed >= 14 {
                 break;
             }
         }
-        (found, titles)
+        found
     }
 
     /// Deep research: the model names what is missing, and that is searched.
     async fn close_gaps(&mut self, budget: &mut usize) -> Result<(), String> {
         for round in 0..2 {
             self.phase("checking", 0.55 + 0.1 * round as f64)?;
-            let (found, titles) = self.best_found();
-            let messages = gap_messages(&self.session.query, &self.inputs.today, &self.session.queries, &found);
-            let queries = match self.ask(messages, GAP_LIMIT).await {
-                Ok(reply) => unused(parse_queries(&reply), &self.session.queries, 5),
-                Err(_) if round == 0 => {
-                    self.env.check()?;
-                    let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
-                    deep_heuristic_queries(&self.session.query, &titles, &self.session.queries)
-                }
+            let found = self.best_found();
+            let messages = gap_messages(&self.subject, &self.inputs.today, &self.session.queries, &found);
+            let named = match self.ask(messages, GAP_LIMIT).await {
+                Ok(reply) => parse_queries(&reply),
                 Err(_) => Vec::new(),
             };
             self.env.check()?;
+            let at_least = if round == 0 { GAP_QUERIES } else { 0 };
+            let queries =
+                gap_queries(named, &self.subject, self.inputs.year, &self.session.queries, at_least);
             if queries.is_empty() {
                 break;
             }
             self.session.queries.extend(queries.iter().map(|query| query.text.clone()));
             self.phase("searching", 0.6 + 0.1 * round as f64)?;
-            let searches = self.services.search(&queries, &self.session.query);
+            let searches = self.services.search(&queries, &self.subject);
             if self.collect(searches, 1.0).await? == 0 {
                 break;
             }
-            self.read_thin(budget).await?;
+            self.read_pages(budget, 6).await?;
         }
         Ok(())
     }
@@ -634,10 +668,10 @@ impl<E: Env> Run<'_, E> {
         if !planned.is_empty() {
             self.session.queries.extend(planned.iter().map(|query| query.text.clone()));
             self.report_activity();
-            let searches = self.services.search(&planned, &self.session.query);
+            let searches = self.services.search(&planned, &self.subject);
             self.collect(searches, 1.0).await?;
         }
-        let question = self.session.query.clone();
+        let question = self.subject.clone();
         if self.pool.entries.iter().all(|entry| entry.notebook || entry.reused) {
             let searches = self.services.search_encyclopedias(&question);
             self.collect(searches, 1.0).await?;
@@ -656,9 +690,13 @@ impl<E: Env> Run<'_, E> {
                 .push("The web search found nothing; only the sources you already had are used.".into());
         }
         let mut reads = if self.deep() { 16 } else { 6 };
-        self.read_thin(&mut reads).await?;
+        // Deep keeps some of its reads for what the gap searches find.
+        self.read_pages(&mut reads, 10).await?;
         if self.deep() {
             self.close_gaps(&mut reads).await?;
+            // Reads the gap searches did not need go to the best pages left.
+            let left = reads;
+            self.read_pages(&mut reads, left).await?;
         }
         Ok(())
     }
@@ -677,7 +715,7 @@ impl<E: Env> Run<'_, E> {
             .collect();
         let scores = watched(
             self.env,
-            tokio::time::timeout(Duration::from_secs(3), self.env.meaning(&self.session.query, texts)),
+            tokio::time::timeout(Duration::from_secs(3), self.env.meaning(&self.subject, texts)),
         )
         .await?;
         let Ok(Some(scores)) = scores else { return Ok(()) };
@@ -711,6 +749,7 @@ impl<E: Env> Run<'_, E> {
             }
         }
         self.session.candidates = kept.iter().map(|&at| candidate(&self.pool.entries[at], &self.terms)).collect();
+        self.session.stats.kept = self.session.candidates.len();
         self.env.emit("research-candidates", json!({"candidates": self.session.candidates}));
         self.report_activity();
         self.env.save(self.session);
@@ -770,7 +809,14 @@ impl<E: Env> Run<'_, E> {
                 .earlier
                 .as_ref()
                 .map(|earlier| (earlier.question.as_str(), earlier.answer.as_str()));
-            let messages = answer::messages(&self.session.query, &self.inputs.today, &sources, earlier, budget);
+            let messages = answer::messages(
+                &self.session.query,
+                &self.inputs.today,
+                &sources,
+                earlier,
+                budget,
+                self.deep(),
+            );
             match self.stream(messages, &valid).await? {
                 // Deep has made up to three calls already and may make five.
                 Err(error) if provider_limits::is_too_large(&error) && shrunk < if self.deep() { 1 } else { 2 } => {
@@ -911,11 +957,17 @@ pub(crate) async fn run<E: Env>(
             pool.insert(entry);
         }
     }
-    let terms = term_list(&session.query);
+    let question = clean_query(&session.query);
+    let subject = match &inputs.earlier {
+        Some(earlier) => clean_query(&format!("{question} {}", earlier.topic)),
+        None => question,
+    };
+    let terms = term_list(&subject);
     let mut run = Run {
         env,
         session,
         inputs,
+        subject,
         services,
         pool,
         terms,

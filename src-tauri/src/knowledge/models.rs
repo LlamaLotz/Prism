@@ -427,11 +427,11 @@ async fn authorize_async_granted(
         let (decision, notify) = {
             let mut guard = runtime.approvals.lock().unwrap();
             let Some(a) = guard.get(&id) else {
-                    return Err("Approval expired".into());
+                return Err("Approval expired".into());
             };
             if a.expires <= Instant::now() {
                 guard.remove(&id);
-                    return Err("Cloud approval timed out".into());
+                return Err("Cloud approval timed out".into());
             }
             let notify = a.notify.clone();
             if let Some(yes) = a.decision {

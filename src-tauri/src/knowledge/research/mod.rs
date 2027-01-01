@@ -74,6 +74,8 @@ pub struct Stats {
     pub read: usize,
     pub cited: usize,
     pub seconds: u64,
+    /// Sources in the session's list; `found` counts every page seen.
+    pub kept: usize,
 }
 
 fn no_answer() -> String {
@@ -321,23 +323,32 @@ fn notebook_entry(source: &crate::study::Source) -> rank::Entry {
     }
 }
 
-/// Whether notebook sources took part in this session or any it followed up.
-/// A session of the chain that cannot be read counts as if they did.
-fn private_chain(root: &Path, previous: &ResearchSession) -> bool {
+/// Whether notebook sources took part in this session or any it followed up,
+/// and the subject of that chain of questions. A session of the chain that
+/// cannot be read counts as if notebook sources had been used.
+fn chain(root: &Path, previous: &ResearchSession) -> (bool, String) {
     let mut session = previous.clone();
+    let mut private = false;
+    let mut questions = Vec::new();
     for _ in 0..64 {
-        if session.use_sources {
-            return true;
-        }
+        private |= session.use_sources;
+        questions.push(session.query.clone());
         let Some(id) = session.follow_up_of.as_deref() else {
-            return false;
+            break;
         };
         let Ok(before) = load_session(root, id) else {
-            return true;
+            private = true;
+            break;
         };
         session = before;
     }
-    true
+    private |= questions.len() >= 64;
+    // The first question names the subject; the latest narrows it.
+    let mut topic = questions.pop().unwrap_or_default();
+    if let Some(latest) = questions.first().filter(|latest| **latest != topic) {
+        topic = format!("{topic} {latest}");
+    }
+    (private, topic)
 }
 
 /// The sources a follow-up takes over: those the earlier answer cited.
@@ -369,10 +380,12 @@ fn earlier(root: &Path, previous: &ResearchSession, use_sources: bool) -> discov
             }
         })
         .collect();
+    let (private, topic) = chain(root, previous);
     discover::Earlier {
         question: previous.query.clone(),
+        topic,
         answer: previous.answer.clone(),
-        private: private_chain(root, previous),
+        private,
         sources,
         next_n: previous.candidates.iter().filter_map(|c| c.n).max().unwrap_or(0) + 1,
     }
@@ -587,6 +600,24 @@ fn finish(session: &mut ResearchSession, outcome: Result<(), String>, cancelled:
     }
 }
 
+const PANICKED: &str = "Research stopped because of an internal error.";
+
+/// Turns a panic into a failed run, so the session and its job are closed
+/// like after any other error.
+fn caught<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| Err(PANICKED.into()))
+}
+
+/// Records how a run ended and takes it off the list of running ones.
+fn close(root: &Path, session: &mut ResearchSession, outcome: Result<(), String>, cancelled: bool) {
+    finish(session, outcome, cancelled);
+    if let Err(error) = save_session(root, session) {
+        session.status = "failed".into();
+        session.error = Some(error);
+    }
+    active().remove(&session.session_id);
+}
+
 fn job_cancelled(app: &tauri::AppHandle, job_id: &str) -> bool {
     crate::db::init_db(app)
         .ok()
@@ -704,7 +735,7 @@ fn research_start_blocking(
     let dedup = format!("research:{session_id}");
     let payload = json!({"sessionId": session_id.clone(), "query": session.query.clone()});
     std::thread::spawn(move || {
-        let outcome = jobs::run_with_id(
+        let outcome = caught(|| jobs::run_with_id(
             &worker_app,
             &worker_job_id,
             "RESEARCH_DISCOVER",
@@ -712,18 +743,14 @@ fn research_start_blocking(
             &dedup,
             payload,
             |job| {
-                let result = work(&worker_app, job, &mut session, request_id);
+                // Caught here too: the job must not stay "running" and hold its slot.
+                let result = caught(|| work(&worker_app, job, &mut session, request_id));
                 models::revoke_run_grants(&job.id);
                 result
             },
-        );
+        ));
         let cancelled = outcome.is_err() && job_cancelled(&worker_app, &session.job_id);
-        finish(&mut session, outcome, cancelled);
-        if let Err(error) = save_session(&root, &session) {
-            session.status = "failed".into();
-            session.error = Some(error);
-        }
-        active().remove(&session.session_id);
+        close(&root, &mut session, outcome, cancelled);
         let ids = |mut payload: Value| {
             payload["jobId"] = json!(session.job_id);
             payload["sessionId"] = json!(session.session_id);
@@ -1132,6 +1159,22 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_panics_ends_as_failed_and_is_no_longer_running() {
+        let (_dir, root) = root();
+        let mut session = session();
+        session.status = "running".into();
+        session.answer_state = "writing".into();
+        active().insert(session.session_id.clone());
+        let outcome = caught(|| -> Result<(), String> { panic!("a broken page") });
+        close(&root, &mut session, outcome, false);
+        assert!(!active().contains(&session.session_id));
+        let stored = load_session(&root, &session.session_id).unwrap();
+        assert_eq!((stored.status.as_str(), stored.phase.as_str()), ("failed", "failed"));
+        assert_eq!(stored.answer_state, "failed");
+        assert_eq!(stored.error.as_deref(), Some(PANICKED));
+    }
+
+    #[test]
     fn session_files_round_trip_under_the_vault() {
         let (_dir, root) = root();
         let session = session();
@@ -1250,6 +1293,7 @@ mod tests {
         save_session(&root, &second).unwrap();
         let taken = earlier(&root, &second, false);
         assert!(taken.private);
+        assert_eq!(taken.topic, "quantum computing");
         assert_eq!(taken.answer, "From the notes.");
 
         first.use_sources = false;

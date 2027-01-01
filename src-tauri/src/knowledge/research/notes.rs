@@ -159,11 +159,21 @@ pub(crate) fn source_title(meta: &store::SourceMeta) -> String {
     "Source".into()
 }
 
-/// Formats a UNIX timestamp (UTC) as `YYYY-MM-DD`, reusing the app's existing
-/// civil-date helper instead of pulling in a date/time dependency.
+/// `YYYY-MM-DD` of a UNIX timestamp where the clock is `offset` from UTC.
+fn date_at(epoch_secs: i64, offset: chrono::FixedOffset) -> String {
+    chrono::DateTime::from_timestamp(epoch_secs, 0)
+        .map(|at| at.with_timezone(&offset).format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+/// The user's local date, for everything shown, written or told to the model.
 pub(crate) fn retrieved_date(epoch_secs: i64) -> String {
-    let (year, month, day, _, _, _) = crate::civil_from_epoch(epoch_secs);
-    format!("{year:04}-{month:02}-{day:02}")
+    use chrono::{Offset, TimeZone};
+    let offset = chrono::Local
+        .timestamp_opt(epoch_secs, 0)
+        .single()
+        .map_or_else(|| chrono::Utc.fix(), |at| at.offset().fix());
+    date_at(epoch_secs, offset)
 }
 
 /// Quotes a value for a YAML double-quoted scalar.
@@ -610,11 +620,16 @@ mod tests {
     }
 
     #[test]
-    fn unix_timestamps_format_as_utc_dates() {
-        assert_eq!(retrieved_date(0), "1970-01-01");
-        assert_eq!(retrieved_date(86_400), "1970-01-02");
-        assert_eq!(retrieved_date(1_700_000_000), "2023-11-14");
-        assert_eq!(retrieved_date(1_741_741_200), "2025-03-12");
+    fn dates_are_those_of_the_given_offset() {
+        let at = |hours: i32, epoch| date_at(epoch, chrono::FixedOffset::east_opt(hours * 3600).unwrap());
+        assert_eq!(at(0, 0), "1970-01-01");
+        assert_eq!(at(0, 86_400), "1970-01-02");
+        assert_eq!(at(0, 1_741_741_200), "2025-03-12");
+        // 2027-01-01 02:00 UTC is still the old year west of Greenwich.
+        assert_eq!(at(0, 1_798_768_800), "2027-01-01");
+        assert_eq!(at(-5, 1_798_768_800), "2026-12-31");
+        assert_eq!(at(9, 1_798_725_600), "2026-12-31");
+        assert_eq!(at(14, 1_798_725_600), "2027-01-01");
     }
 
     #[test]

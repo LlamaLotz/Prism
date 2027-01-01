@@ -97,7 +97,8 @@ async fn search_services(
     if pool.entries.is_empty() {
         pool.add(watched(services.search_pages(query)).await?, 1.0);
     }
-    let year = 1970 + (crate::study::now() as f64 / 31_556_952.0) as i64;
+    let today = crate::knowledge::research::notes::retrieved_date(crate::study::now());
+    let year = today.get(..4).and_then(|year| year.parse().ok()).unwrap_or(2026);
     let question = rank::Question {
         text: query,
         context: &[],
