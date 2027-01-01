@@ -198,6 +198,13 @@ html .sidebar { background-color: var(--nb-panel); background-image: var(--nb-sh
 html .sidebar .sidebar-toolbar-button { color: var(--nb-text) !important; background: var(--nb-card) !important; border-color: var(--nb-border) !important; }
 html .sidebar .sidebar-toolbar-button:hover { color: var(--nb-text) !important; background: var(--nb-selection) !important; }
 .sidebar-compact-actions { display: none; }
+/* A name gets the whole row. Its buttons lie where they will appear, unseen,
+   and take their room only while the row is pointed at or focused. */
+@media (hover: hover) {
+  .sidebar-note-row, .sidebar-tree [data-folder-path] { position: relative; }
+  .sidebar-row-actions { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); opacity: 0; }
+  :is(.sidebar-note-row, [data-folder-path]):is(:hover, :focus-within) > .sidebar-row-actions { position: static; transform: none; opacity: 1; }
+}
 @container vault (max-width: 239px) {
   .sidebar-note-row [data-secondary-action] { display: none; }
   .sidebar-compact-actions { display: inline-flex; }
@@ -699,6 +706,7 @@ html .sidebar .sidebar-pill-button {
   align-items: center;
   justify-content: center;
   gap: 4px;
+  padding-inline: 6px;
 }
 
 /* Floating ingestion log badge: readable in light mode too. */

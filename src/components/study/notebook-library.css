@@ -887,3 +887,16 @@ html .study-workspace .notebook-library .notebook-search .lg-input input {
   min-height: 0;
   height: 100%;
 }
+
+/* The shelf fills from the left, so its caption sits under the books. */
+.notebook-covers--books + .notebook-library__caption {
+  justify-content: flex-start;
+  padding-inline: 8px;
+}
+.notebook-covers--books + .notebook-library__caption > div {
+  width: min(320px, 100%);
+}
+html .study-workspace .notebook-library__caption button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}

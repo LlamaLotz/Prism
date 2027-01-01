@@ -608,6 +608,16 @@
   border-radius: 8px;
   color: var(--nb-text);
 }
+.note-properties[data-empty]:not([open]) {
+  margin-top: 4px;
+  padding-block: 0;
+  background: transparent;
+  border-color: transparent;
+}
+.note-properties[data-empty]:not([open]) summary {
+  min-height: 24px;
+  color: var(--nb-secondary);
+}
 .note-properties-fields {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));

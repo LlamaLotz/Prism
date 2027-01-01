@@ -1177,7 +1177,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="sidebar-note-content flex items-center gap-2 truncate flex-1 pr-2">
           <FileText filled={isActive} className={`sidebar-note-icon w-4 h-4 shrink-0 ${isActive ? 'text-[var(--color-brand-500)]' : 'text-[var(--nb-secondary)]'}`} />
           <div className="sidebar-note-copy min-w-0 flex-1 flex flex-col">
-            <span className="truncate">{note.title}</span>
+            <span className="truncate" title={note.title}>{note.title}</span>
             {secondary && (
               <span className="sidebar-search-result__context block truncate text-[11px] font-normal leading-4 text-[var(--nb-secondary)]" title={secondary}>
                 {secondary}
@@ -1189,7 +1189,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {/* Note Hover Actions — clicking the row already opens the note, so
             only Rename, Delete and the compact menu render here. */}
-        {!sourceChooserMode && <div className="flex items-center gap-1.5 shrink-0 opacity-100 transition-opacity">
+        {!sourceChooserMode && <div className="sidebar-row-actions flex items-center gap-1.5 shrink-0">
           <button
             onClick={(e) => {
               e.stopPropagation();
@@ -1278,14 +1278,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
           ) : (
             <FolderOpen className="w-4 h-4 shrink-0 text-[var(--nb-focus)]" filled />
           )}
-          <span className="truncate font-medium">{folder.name}</span>
+          <span className="truncate font-medium" title={folder.name}>{folder.name}</span>
           <span className="sidebar-secondary-label text-xs text-[var(--nb-secondary)] shrink-0 tabular-nums">
             {formatItemCount(total)}
           </span>
         </div>
 
         {/* Folder Hover Actions — delete lives in the folder pill */}
-        {!sourceChooserMode && <div className="flex items-center gap-1.5 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+        {!sourceChooserMode && <div className="sidebar-row-actions sidebar-row-actions--folder flex items-center gap-1.5 shrink-0">
           <button
             onClick={(e) => {
               e.stopPropagation();
