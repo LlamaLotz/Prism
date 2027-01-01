@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
-import { researchRuntime } from '../services/researchRuntime';
+import { useEffect, useRef, useState } from 'react';
+import { prefersReducedMotion } from '../lib/motion';
+import { researchRuntime, takeResearchSettingsRequest } from '../services/researchRuntime';
 import { toast } from '../services/toast';
 
 /**
@@ -10,6 +11,17 @@ export function ResearchSettings({ searxngUrl, onSearxngUrl }: { searxngUrl: str
   const [key, setKey] = useState('');
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    // A frame later: Settings first puts a newly opened section back at its top.
+    const frame = requestAnimationFrame(() => {
+      if (!takeResearchSettingsRequest()) return;
+      heading.current?.parentElement?.scrollIntoView({ block: 'start', behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+      heading.current?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -37,7 +49,7 @@ export function ResearchSettings({ searxngUrl, onSearxngUrl }: { searxngUrl: str
 
   return (
     <section className="mt-6 rounded-xl border border-slate-800 bg-slate-900/40 p-5 space-y-4" aria-label="Research" data-agent-id="research-settings">
-      <h3 className="ui-heading text-sm font-semibold text-slate-100">Research</h3>
+      <h3 ref={heading} tabIndex={-1} className="ui-heading text-sm font-semibold text-slate-100">Research</h3>
       <div className="space-y-1.5">
         <label className="block text-xs font-medium text-slate-400" htmlFor="research-exa-key">Exa key (optional)</label>
         <div className="flex flex-wrap items-center gap-2">

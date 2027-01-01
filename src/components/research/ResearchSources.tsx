@@ -2,7 +2,7 @@ import { memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } fro
 import type { ResearchCandidate } from '../../types';
 import { PrismButton } from '../glisse';
 import { plainPassage } from './plainPassage';
-import { formatDate, isWebUrl, plural, siteOf } from './researchModel';
+import { formatDate, isWebUrl, plural, siteOf, tileSources } from './researchModel';
 
 /** The first letter of the site. Icons are never loaded from other servers. */
 function SiteMark({ candidate }: { candidate: ResearchCandidate }) {
@@ -53,8 +53,10 @@ const Row = memo(function Row({ candidate, selected, onSelect, onPreview }: {
   </li>;
 });
 
-export function ResearchSources({ candidates, found, loading, open, onOpenChange, focus, selected, onSelect, onPreview, actions }: {
+export function ResearchSources({ candidates, answer, found, loading, open, onOpenChange, focus, selected, onSelect, onPreview, actions }: {
   candidates: ResearchCandidate[];
+  /** The finished answer, empty while it is still being written. */
+  answer: string;
   /** Pages the searches returned; the list holds the best of them. */
   found: number;
   /** Sources are still being looked for. */
@@ -80,6 +82,7 @@ export function ResearchSources({ candidates, found, loading, open, onOpenChange
       && (!words || `${row.title} ${siteOf(row)} ${(row.passages ?? []).join(' ')}`.toLowerCase().includes(words)));
   }, [candidates, filter, citedOnly, anyCited]);
   const handled = useRef(0);
+  const tiles = useMemo(() => tileSources(candidates, answer), [candidates, answer]);
 
   useEffect(() => {
     if (!focus || !open || handled.current === focus.at) return;
@@ -102,7 +105,7 @@ export function ResearchSources({ candidates, found, loading, open, onOpenChange
   }
   return <section className="research-sources" aria-label="Sources">
     {!open && <ul className="research-strip">
-      {candidates.slice(0, 4).map((row) => <li key={row.key}>
+      {tiles.map((row) => <li key={row.key}>
         <button type="button" className="research-tile" onClick={() => onOpenChange(true)} title={row.title}>
           <span className="research-tile__title">{row.title}</span>
           <span className="research-tile__meta"><SiteMark candidate={row} /><span>{siteOf(row)}</span>{row.n != null && <span>{row.n}</span>}</span>

@@ -188,6 +188,27 @@ export function citedNumbers(answer: string): Set<number> {
   return found;
 }
 
+/**
+ * The sources shown as tiles. With a finished `answer` these are the ones it
+ * cites, in the order it first cites them; uncited ones only fill free places.
+ * Both groups give one place per site before a site gets a second.
+ */
+export function tileSources(candidates: ResearchCandidate[], answer: string, count = 4): ResearchCandidate[] {
+  const order = [...citedNumbers(answer)];
+  const cited = order.flatMap((n) => candidates.filter((row) => row.n === n).slice(0, 1));
+  const uncited = candidates.filter((row) => !cited.includes(row));
+  const site = (row: ResearchCandidate) => (isWebUrl(row.url) ? siteOf(row) : row.key);
+  const sites = new Set<string>();
+  const pick = (rows: ResearchCandidate[], room: number) => {
+    const first = rows.filter((row) => !sites.has(site(row)) && !!sites.add(site(row))).slice(0, room);
+    const more = rows.filter((row) => !first.includes(row)).slice(0, room - first.length);
+    // Kept in the order given, so a tile does not move when another joins.
+    return rows.filter((row) => first.includes(row) || more.includes(row));
+  };
+  const chosen = pick(cited, count);
+  return [...chosen, ...pick(uncited, count - chosen.length)];
+}
+
 /** The answer with the sources it cites, for the clipboard. */
 export function answerWithSources(session: Session): string {
   const cited = citedNumbers(session.answer);

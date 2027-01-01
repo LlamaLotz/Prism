@@ -32,6 +32,16 @@ export interface ResearchSearchStatus {
   searxngUrl: string;
 }
 
+// "Research settings" asks Settings to show its Research part, not just the page.
+let settingsAskedAt = 0;
+export const askForResearchSettings = () => { settingsAskedAt = Date.now(); };
+/** True once after a request; one that nothing took up in time lapses. */
+export function takeResearchSettingsRequest(): boolean {
+  const asked = Date.now() - settingsAskedAt < 5000;
+  settingsAskedAt = 0;
+  return asked;
+}
+
 /**
  * Typed bridge to the Rust research runtime. Events are token-scoped: a newer
  * run must never receive a stale candidate list from an older job.

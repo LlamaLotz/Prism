@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { Collection } from '../../services/study';
 import { claimInlineApproval, knowledge, releaseInlineApproval, type CloudApproval } from '../../services/knowledge';
-import { researchRuntime, type ResearchPreview } from '../../services/researchRuntime';
+import { askForResearchSettings, researchRuntime, type ResearchPreview } from '../../services/researchRuntime';
 import { appController } from '../../services/appController';
 import { copyText } from '../../utils/clipboard';
 import type { ResearchDepth, ResearchSummary } from '../../types';
@@ -620,6 +620,7 @@ export function ResearchPanel({
       <ResearchSources
         key={current.sessionId}
         candidates={current.candidates}
+        answer={finished ? current.answer : ''}
         found={found}
         loading={running}
         open={listOpen}
@@ -679,7 +680,7 @@ export function ResearchPanel({
       <StudyMenu label="More" icon={<MoreHorizontal size={18} aria-hidden="true" />}>
         <ResearchMenuItems>
           <PrismButton type="button" role="menuitem" onClick={() => setUrlOpen(true)}>Add a URL</PrismButton>
-          {onOpenSettings && <PrismButton type="button" role="menuitem" onClick={onOpenSettings}>Research settings</PrismButton>}
+          {onOpenSettings && <PrismButton type="button" role="menuitem" onClick={() => { askForResearchSettings(); onOpenSettings(); }}>Research settings</PrismButton>}
         </ResearchMenuItems>
       </StudyMenu>
       {onClose && <PrismButton type="button" onClick={onClose} aria-label="Close research">Close</PrismButton>}

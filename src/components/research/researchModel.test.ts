@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ResearchCandidate, ResearchSession } from '../../types';
-import { answerBlocks, answerWithSources, blockRanges, mergeCandidates, mergeSnapshot, normalizeSession } from './researchModel';
+import { answerBlocks, answerWithSources, blockRanges, mergeCandidates, mergeSnapshot, normalizeSession, tileSources } from './researchModel';
 
 const row = (key: string, n: number | null = null): ResearchCandidate => ({
   key, n, title: key, url: `https://example.com/${key}`, domain: 'example.com', snippet: '', extractedChars: 0,
@@ -42,6 +42,26 @@ describe('research model', () => {
     expect(blocks.map((b) => b.text.trim())).toEqual(['Intro.', '- one\n\n- two', '```\na\n\nb\n```', 'End [1].']);
     for (const block of blocks) expect(answer.slice(block.start, block.start + block.text.length)).toBe(block.text);
     expect(blockRanges(blocks[3], [[blocks[3].start, blocks[3].start + 3], [0, 2]])).toBe('0-3');
+  });
+
+  const on = (n: number, site: string): ResearchCandidate => ({ ...row(`s${n}`, n), url: `https://${site}/${n}`, domain: site });
+  const numbers = (rows: ResearchCandidate[]) => rows.map((c) => c.n);
+
+  it('shows different sites as tiles while there is no answer', () => {
+    const rows = [on(1, 'wiki.org'), on(2, 'wiki.org'), on(3, 'a.org'), on(4, 'b.org'), on(5, 'c.org')];
+    expect(numbers(tileSources(rows, ''))).toEqual([1, 3, 4, 5]);
+    expect(numbers(tileSources(rows.slice(0, 3), ''))).toEqual([1, 2, 3]);
+  });
+
+  it('shows the cited sources in the order of their first citation', () => {
+    const rows = [on(1, 'wiki.org'), on(2, 'a.org'), on(3, 'a.org'), on(4, 'b.org'), on(5, 'c.org'), on(6, 'd.org')];
+    expect(numbers(tileSources(rows, 'A [5]. B [2][3]. C [4, 6] [5].'))).toEqual([5, 2, 4, 6]);
+  });
+
+  it('fills the tiles with further cited sources before uncited ones', () => {
+    const rows = [on(1, 'wiki.org'), on(2, 'a.org'), on(3, 'a.org'), on(4, 'b.org'), on(5, 'a.org')];
+    expect(numbers(tileSources(rows, 'A [2]. B [3].'))).toEqual([2, 3, 1, 4]);
+    expect(numbers(tileSources(rows, 'A [3] [99].'))).toEqual([3, 1, 2, 4]);
   });
 
   it('copies the answer with the sources it cites', () => {

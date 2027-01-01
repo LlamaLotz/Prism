@@ -217,7 +217,10 @@ test('research settings keep the Exa key out of the field and save the SearXNG a
   await page.getByRole('menuitem', { name: 'Research settings' }).click();
 
   const settings = page.locator('.settings-page-overlay').getByRole('region', { name: 'Research', exact: true });
+  await expect(settings.getByRole('heading', { name: 'Research', exact: true })).toBeFocused();
+  await expect(settings.getByRole('heading', { name: 'Research', exact: true })).toBeInViewport();
   const key = settings.getByLabel('Exa key (optional)');
+  await expect(key).toBeInViewport();
   await expect(key).toHaveAttribute('type', 'password');
   await key.fill('exa-test-key');
   await settings.getByRole('button', { name: 'Save key' }).click();
@@ -267,6 +270,20 @@ for (const width of [320, 1100]) {
     expect(await row.locator('.research-history__open span').evaluate((node) => node.scrollWidth > node.clientWidth)).toBe(true);
   });
 }
+
+test('tiles switch to the cited sources once the answer is done', async ({ page }) => {
+  const panel = await openPanel(page);
+  await startRun(page, panel);
+  const rows = [1, 2, 3, 4, 5, 6].map((n) => source(n));
+  const titles = panel.locator('.research-tile__title');
+  await emit(page, 'research-candidates', { candidates: rows });
+  await emit(page, 'research-phase', { phase: 'writing', progress: 0.8 });
+  await emit(page, 'research-answer', { text: 'First [6]. Then [5].', done: false });
+  await expect(titles).toHaveText(['Reef study 1', 'Reef study 2', 'Reef study 3', 'Reef study 4']);
+  await patch(page, 'ses1', { ...saved('ses1', { candidates: rows, answer: 'First [6]. Then [5].' }), jobId: 'job1' });
+  await emit(page, 'research-phase', { phase: 'done', progress: 1 });
+  await expect(titles).toHaveText(['Reef study 6', 'Reef study 5', 'Reef study 1', 'Reef study 2']);
+});
 
 test('recent research is deleted only after confirming', async ({ page }) => {
   const panel = await openPanel(page, [saved('old')]);
