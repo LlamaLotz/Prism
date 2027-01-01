@@ -96,6 +96,7 @@ import { syncNoteTitle } from './utils/formatter';
 import { syncHeadings } from './services/headingSync';
 import { applyAccentColor } from './utils/accentColor';
 import { applyWindowIcon } from './services/appIcon';
+import { rememberSplashLogo } from './components/splashMedia';
 import { NoteGraphWorkspace } from './components/NoteGraphWorkspace';
 import { ResizeHandle } from './components/ResizeHandle';
 import { sidebarLayout, savedPanelWidth } from './utils/sidebarLayout';
@@ -1008,6 +1009,8 @@ export default function App() {
   // passed so light mode swaps white logos to their grey counterparts.
   useEffect(() => {
     applyWindowIcon(settings.appearance.appIcon, settings.appearance.themeMode);
+    // Only loaded settings: the defaults would overwrite the remembered icon.
+    if (settingsReadyRef.current) rememberSplashLogo(settings.appearance.appIcon);
   }, [settings.appearance.appIcon, settings.appearance.themeMode]);
 
   // Startup splash: the Liquid Glass logo entrance plays immediately while

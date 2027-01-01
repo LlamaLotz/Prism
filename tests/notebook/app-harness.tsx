@@ -261,6 +261,7 @@ const settings = {
   appearance: {
     themeStyle: query.get('theme') || 'industrial',
     themeMode: query.get('mode') || 'dark',
+    appIcon: query.get('appicon') || '',
     darkVariant: query.has('pure-black') ? 'pure-black' : (query.get('darkVariant') || query.get('variant') || 'default'),
     liquidGlassOpacity: 0.93,
     glossEffects: query.get('effects') || 'balanced',
