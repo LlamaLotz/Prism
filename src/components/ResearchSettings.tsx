@@ -57,7 +57,7 @@ export function ResearchSettings({ searxngUrl, onSearxngUrl }: { searxngUrl: str
             id="research-exa-key"
             type="password"
             autoComplete="off"
-            className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            className="min-w-0 flex-1 rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-200 focus:outline-none focus:border-brand-500"
             value={key}
             placeholder={saved ? 'A key is saved' : ''}
             onChange={(event) => setKey(event.target.value)}
@@ -73,7 +73,7 @@ export function ResearchSettings({ searxngUrl, onSearxngUrl }: { searxngUrl: str
         <input
           id="research-searxng"
           type="url"
-          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+          className="w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-200 focus:outline-none focus:border-brand-500"
           value={searxngUrl}
           placeholder="https://search.example.org"
           onChange={(event) => onSearxngUrl(event.target.value)}
