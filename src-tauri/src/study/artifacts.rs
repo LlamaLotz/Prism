@@ -23,12 +23,15 @@ pub fn update(c:&Connection,old:&Artifact,next:&Artifact)->Result<(),String>{
 pub fn parse(text:&str)->Result<Value,String>{let text=text.trim();let text=if text.starts_with("```"){text.lines().skip(1).collect::<Vec<_>>().join("\n").trim_end_matches('`').trim().to_string()}else{text.into()};serde_json::from_str(&text).map_err(|e|format!("Invalid generated structure: {e}. Retry explicitly."))}
 fn array<'a>(v:&'a Value,key:&str)->Result<&'a Vec<Value>,String>{let a=v[key].as_array().ok_or_else(||format!("Missing {key} list"))?;if a.is_empty()||a.len()>500{return Err(format!("{key} must contain 1–500 items"));}Ok(a)}
 fn text(v:&Value,key:&str)->Result<(),String>{if !v[key].as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=50000){return Err(format!("Invalid {key}"));}Ok(())}
+fn filled(v:&Value,key:&str)->Result<(),String>{text(v,key).map_err(|_|format!("the {key} is empty or too long"))}
+/// Checks one list entry and names it in the message, so the editor can show it there.
+fn each(items:&[Value],name:&str,check:impl Fn(&Value)->Result<(),String>)->Result<(),String>{for (i,item) in items.iter().enumerate(){check(item).map_err(|e|format!("{name} {}: {e}",i+1))?;}Ok(())}
 pub fn validate(kind:&str,v:&Value)->Result<(),String>{
     if v.to_string().len()>8*1024*1024{return Err("Artifact exceeds 8 MB".into());}text(v,"title")?;
     match kind{
-        "table"=>{let cols=array(v,"columns")?;if cols.len()>20||cols.iter().any(|c|c.as_str().is_none()){return Err("Use up to 20 text columns".into());}for row in array(v,"rows")?{let cells=row["cells"].as_array().ok_or("Missing table cells")?;if cells.len()!=cols.len()||cells.iter().any(|v|!v.is_string()&&!v.is_null()){return Err("Table rows must match the columns".into());}}},
-        "quiz"=>for q in array(v,"questions")?{text(q,"question")?;text(q,"explanation")?;let opts=array(q,"options")?;if !(2..=6).contains(&opts.len())||opts.iter().any(|x|!x.is_string())||q["answer"].as_u64().is_none_or(|n|n>=opts.len() as u64){return Err("Invalid quiz options or answer".into());}},
-        "flashcards"=>for c in array(v,"cards")?{text(c,"front")?;text(c,"back")?;},
+        "table"=>{let cols=array(v,"columns")?;if cols.len()>20||cols.iter().any(|c|c.as_str().is_none()){return Err("Use up to 20 text columns".into());}each(array(v,"rows")?,"Row",|row|{let cells=row["cells"].as_array().ok_or("the cells are missing")?;if cells.len()!=cols.len()||cells.iter().any(|v|!v.is_string()&&!v.is_null()){return Err("the cells do not match the columns".into());}Ok(())})?;},
+        "quiz"=>each(array(v,"questions")?,"Question",|q|{filled(q,"question")?;filled(q,"explanation")?;let opts=q["options"].as_array().filter(|o|(2..=6).contains(&o.len())&&o.iter().all(Value::is_string)).ok_or("use 2 to 6 answer options")?;if q["answer"].as_u64().is_none_or(|n|n>=opts.len() as u64){return Err("choose the correct answer".into());}Ok(())})?,
+        "flashcards"=>each(array(v,"cards")?,"Card",|c|{filled(c,"front")?;filled(c,"back")})?,
         "slides"=>for s in array(v,"slides")?{text(s,"title")?;if !s["bullets"].as_array().is_some_and(|a|a.len()<=12&&a.iter().all(Value::is_string))||!s["notes"].is_string(){return Err("Invalid slide bullets or speaker notes".into());}},
         "mindmap"=>{let nodes=array(v,"nodes")?;let mut ids=HashSet::new();for n in nodes{text(n,"id")?;text(n,"label")?;if !ids.insert(n["id"].as_str().unwrap()){return Err("Duplicate mind-map node".into());}}if nodes.iter().filter(|n|n["parentId"].is_null()).count()!=1{return Err("Mind map must have one root".into());}for n in nodes{let mut parent=&n["parentId"];let mut depth=1;while !parent.is_null(){let next=nodes.iter().find(|p|p["id"]==*parent).ok_or("Missing parent node")?;depth+=1;if depth>6{return Err("Mind map must be acyclic and at most six levels deep".into());}parent=&next["parentId"];}}},
         "podcast"=>{
@@ -105,13 +108,46 @@ pub fn prompt(kind:&str)->Result<&'static str,String>{Ok(match kind{
 "slides"=>r#"Schema: {"title":"...","shortfall":"","slides":[{"title":"...","bullets":["..."],"notes":"Speaker notes","sourceIds":["..."]}]}. Produce 6–12 slides; slide 1 is a crisp title/overview slide; at most 6 bullets per slide, at most 18 words per bullet, and speaker notes at most 80 words per slide."#,
 "mindmap"=>r#"Schema: {"title":"...","shortfall":"","nodes":[{"id":"root","parentId":null,"label":"...","sourceIds":["..."]},{"id":"child","parentId":"root","label":"...","sourceIds":["..."]}]}. One root, unique IDs, no cycles, at most 6 levels."#,
 _=>return Err("Unknown tool".into())})}
-pub fn schedule(previous:i64,rating:&str,at:i64)->Result<(i64,i64),String>{let days=match rating{"again"=>0,"hard"=>1,"good"=>if previous==0{1}else{previous.saturating_mul(2).min(365)},"easy"=>if previous==0{4}else{previous.saturating_mul(3).min(365)},_=>return Err("Invalid review rating".into())};let due=if days==0{at.saturating_add(600)}else{at.saturating_add(days.saturating_mul(86400))};Ok((days,due))}
+/// The new interval in days and the next due time. `intervalFor` in
+/// `src/utils/reviewSchedule.ts` shows the same numbers under the buttons.
+pub fn schedule(previous:i64,rating:&str,at:i64)->Result<(i64,i64),String>{
+    let previous=previous.clamp(0,365);
+    let days=match rating{
+        // A lapse comes back in ten minutes but keeps a quarter of what was
+        // learned: starting a well known card at zero would repeat it for weeks.
+        "again"=>if previous==0{0}else{(previous/4).max(1)},
+        // Still remembered, so the interval grows, if only a little.
+        "hard"=>if previous==0{1}else{(previous*6/5).max(previous+1)},
+        "good"=>if previous==0{1}else{previous*2},
+        "easy"=>if previous==0{4}else{previous*3},
+        _=>return Err("Invalid review rating".into()),
+    }.min(365);
+    let due=at.saturating_add(if rating=="again"{600}else{days*86400});
+    Ok((days,due))
+}
 pub fn review(c:&Connection,id:&str,card:&str,rating:&str,at:i64)->Result<Value,String>{let a=get(c,id)?;if a.kind!="flashcards"||!a.body["cards"].as_array().unwrap().iter().any(|v|v["id"]==card){return Err("Card not found".into());}let old=c.query_row("SELECT interval_days FROM reviews WHERE artifact_id=?1 AND card_id=?2",params![id,card],|r|r.get(0)).optional().map_err(error)?.unwrap_or(0);let (interval,due)=schedule(old,rating,at)?;let tx=c.unchecked_transaction().map_err(error)?;tx.execute("INSERT INTO reviews VALUES(?1,?2,?3,?4) ON CONFLICT(artifact_id,card_id) DO UPDATE SET interval_days=excluded.interval_days,due=excluded.due",params![id,card,interval,due]).map_err(error)?;tx.execute("INSERT INTO review_events VALUES(?1,?2,?3,?4,?5,?6)",params![uuid::Uuid::new_v4().to_string(),id,card,rating,at,due]).map_err(error)?;tx.commit().map_err(error)?;reviews(c,id)}
 pub fn reviews(c:&Connection,id:&str)->Result<Value,String>{let mut q=c.prepare("SELECT card_id,interval_days,due FROM reviews WHERE artifact_id=?1").map_err(error)?;let rows=q.query_map([id],|r|Ok(json!({"cardId":r.get::<_,String>(0)?,"intervalDays":r.get::<_,i64>(1)?,"due":r.get::<_,i64>(2)?}))).map_err(error)?.collect::<Result<Vec<_>,_>>().map_err(error)?;Ok(json!(rows))}
 pub fn attempt(c:&Connection,id:&str,answers:Value)->Result<Value,String>{let a=get(c,id)?;if a.kind!="quiz"{return Err("Not a quiz".into());}let questions=a.body["questions"].as_array().unwrap();let answers=answers.as_array().ok_or("Invalid answers")?;if answers.len()!=questions.len(){return Err("Answer every question".into());}let mut score=0;for (q,answer) in questions.iter().zip(answers){let n=answer.as_u64().ok_or("Answer every question")?;if n>=q["options"].as_array().unwrap().len() as u64{return Err("Invalid choice".into());}if q["answer"].as_u64()==Some(n){score+=1;}}c.execute("INSERT INTO attempts VALUES(?1,?2,?3,?4,?5,?6)",params![uuid::Uuid::new_v4().to_string(),id,json!({"answers":answers,"artifactVersion":a.version}).to_string(),score,questions.len() as i64,now()]).map_err(error)?;attempts(c,id)}
 pub fn attempts(c:&Connection,id:&str)->Result<Value,String>{let mut q=c.prepare("SELECT score,total,created FROM attempts WHERE artifact_id=?1 ORDER BY rowid DESC").map_err(error)?;let rows=q.query_map([id],|r|Ok(json!({"score":r.get::<_,i64>(0)?,"total":r.get::<_,i64>(1)?,"created":r.get::<_,i64>(2)?}))).map_err(error)?.collect::<Result<Vec<_>,_>>().map_err(error)?;Ok(json!(rows))}
 #[cfg(test)]mod tests{use super::*;
-#[test]fn scheduling_is_deterministic(){assert_eq!(schedule(0,"again",100).unwrap(),(0,700));assert_eq!(schedule(0,"good",100).unwrap(),(1,86500));assert_eq!(schedule(4,"good",0).unwrap().0,8);assert_eq!(schedule(0,"easy",0).unwrap().0,4);assert_eq!(schedule(200,"easy",0).unwrap().0,365);assert_eq!(schedule(100,"hard",0).unwrap().0,1);}
+#[test]fn scheduling_is_deterministic(){assert_eq!(schedule(0,"again",100).unwrap(),(0,700));assert_eq!(schedule(0,"good",100).unwrap(),(1,86500));assert_eq!(schedule(4,"good",0).unwrap().0,8);assert_eq!(schedule(0,"easy",0).unwrap().0,4);assert_eq!(schedule(200,"easy",0).unwrap().0,365);assert_eq!(schedule(100,"hard",0).unwrap().0,120);}
+#[test]fn hard_and_again_keep_what_was_learned(){
+    let next=|previous,rating|schedule(previous,rating,0).unwrap().0;
+    // Hard grows a learned card and never sends it back to one day.
+    assert_eq!(next(0,"hard"),1);assert_eq!(next(1,"hard"),2);assert_eq!(next(4,"hard"),5);assert_eq!(next(60,"hard"),72);assert_eq!(next(365,"hard"),365);
+    // Again comes back in ten minutes and keeps a quarter of the interval.
+    assert_eq!(schedule(60,"again",100).unwrap(),(15,700));assert_eq!(schedule(2,"again",100).unwrap(),(1,700));assert_eq!(schedule(0,"again",100).unwrap(),(0,700));
+    let mut interval=0;let seen:Vec<i64>=["good","good","good","again","good","hard","easy"].iter().map(|rating|{interval=next(interval,rating);interval}).collect();
+    assert_eq!(seen,[1,2,4,1,2,3,9]);
+}
+#[test]fn validation_names_the_item_at_fault(){
+    let quiz=json!({"title":"Quiz","questions":[{"question":"q","explanation":"e","options":["a","b"],"answer":0},{"question":"q","explanation":"e","options":["a","b"],"answer":-1}]});
+    assert_eq!(validate("quiz",&quiz).unwrap_err(),"Question 2: choose the correct answer");
+    let one=json!({"title":"Quiz","questions":[{"question":"q","explanation":"e","options":["a"],"answer":0}]});
+    assert_eq!(validate("quiz",&one).unwrap_err(),"Question 1: use 2 to 6 answer options");
+    assert_eq!(validate("flashcards",&json!({"title":"Cards","cards":[{"front":"f","back":"b"},{"front":" ","back":"b"}]})).unwrap_err(),"Card 2: the front is empty or too long");
+    assert_eq!(validate("table",&json!({"title":"T","columns":["a"],"rows":[{"cells":["x"]},{"cells":[]}]})).unwrap_err(),"Row 2: the cells do not match the columns");
+}
 #[test]fn reject_invalid_quiz_and_cycles(){assert!(validate("quiz",&json!({"title":"Quiz","questions":[{"question":"q","explanation":"e","options":["a","b"],"answer":2}]})).is_err());assert!(validate("mindmap",&json!({"title":"Map","nodes":[{"id":"a","label":"a","parentId":"b"},{"id":"b","label":"b","parentId":"a"}]})).is_err());}
 #[test]fn mindmap_accepts_five_levels_and_rejects_deeper_or_cyclic_trees(){
     let tree = |levels: usize| {

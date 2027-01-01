@@ -18,7 +18,7 @@ use std::path::PathBuf;
 pub fn allowed_formats(kind: &str) -> &'static [&'static str] {
     match kind {
         "table" => &["csv", "md"],
-        "quiz" => &["md"],
+        "quiz" => &["apkg", "csv", "md"],
         "flashcards" => &["apkg", "csv", "md"],
         "mindmap" => &["svg", "md"],
         "slides" => &["pptx", "md"],
@@ -162,6 +162,60 @@ fn unique_note_path(
     Err("Could not choose an unused filename".into())
 }
 
+struct QuizRow {
+    id: String,
+    question: String,
+    options: Vec<String>,
+    answer: usize,
+    explanation: String,
+}
+
+fn option_letter(index: usize) -> char {
+    (b'A' + (index % 26) as u8) as char
+}
+
+/// The questions of a validated quiz, for the table and card exports.
+fn quiz_rows(body: &Value) -> Result<Vec<QuizRow>, String> {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let questions = body["questions"].as_array().ok_or("Invalid quiz questions")?;
+    questions
+        .iter()
+        .map(|q| {
+            Ok(QuizRow {
+                id: text(&q["id"]),
+                question: text(&q["question"]),
+                options: q["options"].as_array().ok_or("Invalid quiz options")?.iter().map(text).collect(),
+                answer: q["answer"].as_u64().ok_or("Invalid quiz answer")? as usize,
+                explanation: text(&q["explanation"]),
+            })
+        })
+        .collect()
+}
+
+/// An Anki card per question: the options on the front, the answer on the back.
+fn quiz_as_cards(a: &artifacts::Artifact) -> Result<artifacts::Artifact, String> {
+    let cards: Vec<Value> = quiz_rows(&a.body)?
+        .into_iter()
+        .map(|q| {
+            let lettered: Vec<String> = q
+                .options
+                .iter()
+                .enumerate()
+                .map(|(i, option)| format!("{}. {option}", option_letter(i)))
+                .collect();
+            json!({
+                "id": q.id,
+                "front": format!("{}\n\n{}", q.question, lettered.join("\n")),
+                "back": format!("{}\n\n{}", lettered[q.answer], q.explanation),
+            })
+        })
+        .collect();
+    let mut deck = a.clone();
+    deck.kind = "flashcards".into();
+    deck.body = json!({"title": a.title, "cards": cards});
+    Ok(deck)
+}
+
 /// Renders an artifact fully offline in the requested format.
 pub fn render_artifact_export(
     s: &Scope,
@@ -180,6 +234,7 @@ pub fn render_artifact_export(
         "md" => markdown::render(a).map(String::into_bytes),
         "csv" => csv::render(a),
         "svg" => svg::render(a).map(String::into_bytes),
+        "apkg" if a.kind == "quiz" => apkg::render(&quiz_as_cards(a)?),
         "apkg" => apkg::render(a),
         "pptx" => pptx::render(a),
         "mp3" => {
@@ -396,7 +451,7 @@ mod tests {
     #[test]
     fn format_matrix_matches_the_contract() {
         assert_eq!(allowed_formats("table"), &["csv", "md"]);
-        assert_eq!(allowed_formats("quiz"), &["md"]);
+        assert_eq!(allowed_formats("quiz"), &["apkg", "csv", "md"]);
         assert_eq!(allowed_formats("flashcards"), &["apkg", "csv", "md"]);
         assert_eq!(allowed_formats("mindmap"), &["svg", "md"]);
         assert_eq!(allowed_formats("slides"), &["pptx", "md"]);
@@ -477,6 +532,39 @@ mod tests {
         assert!(md.contains("\n\n---\n\n## Answer Key & Explanations"));
         assert!(md.contains("1. **B. Mitochondria** — Mitochondria perform oxidative phosphorylation."));
         assert!(md.contains("2. **A. Chlorophyll** — Chlorophyll absorbs light in chloroplasts."));
+    }
+
+    #[test]
+    fn quiz_exports_as_csv_and_anki() {
+        let scope_dir = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            vault_id: "v".into(),
+            root: scope_dir.path().to_path_buf(),
+            generation: "g".into(),
+        };
+        let quiz = artifact(
+            "quiz",
+            "Check",
+            json!({"title":"Check","questions":[
+                {"id":"q1","question":"Which, then?","options":["=A","Beta"],"answer":1,"explanation":"Because <b>.","sourceIds":[]},
+                {"id":"q2","question":"Third","options":["x","y","z"],"answer":0,"explanation":"e","sourceIds":[]}
+            ]}),
+        );
+        let csv = String::from_utf8(render_artifact_export(&scope, &quiz, "csv").unwrap()).unwrap();
+        assert_eq!(
+            csv,
+            "Question,Option A,Option B,Option C,Correct answer,Explanation\r\n\"Which, then?\",'=A,Beta,,B,Because <b>.\r\nThird,x,y,z,A,e\r\n"
+        );
+        let package = unzip(&render_artifact_export(&scope, &quiz, "apkg").unwrap());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &package["collection.anki2"]).unwrap();
+        let c = rusqlite::Connection::open(file.path()).unwrap();
+        let fields: String = c
+            .query_row("SELECT flds FROM notes ORDER BY sfld DESC LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fields, "Which, then?<br><br>A. =A<br>B. Beta\u{1f}B. Beta<br><br>Because &lt;b&gt;.");
+        let cards: i64 = c.query_row("SELECT count(*) FROM cards", [], |r| r.get(0)).unwrap();
+        assert_eq!(cards, 2);
     }
 
     #[test]
@@ -846,7 +934,7 @@ mod tests {
             "Quiz",
             json!({"title": "Quiz", "questions": [{"question": "Q", "options": ["A", "B"], "answer": 0, "explanation": "E"}]}),
         );
-        let err = render_artifact_export(&scope, &quiz, "csv").unwrap_err();
+        let err = render_artifact_export(&scope, &quiz, "svg").unwrap_err();
         assert!(err.contains("Unsupported export format"), "{err}");
         let malformed = artifact("table", "Broken", json!({}));
         let err = render_artifact_export(&scope, &malformed, "md").unwrap_err();
