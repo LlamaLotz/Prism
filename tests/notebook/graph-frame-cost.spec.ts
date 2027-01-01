@@ -41,6 +41,27 @@ test('a frame takes far fewer draw calls than there are notes, links and glows',
   expect(perFrame).toBeLessThan(600);
 });
 
+test('the 2D layout stops once nothing visibly moves', async ({ page }) => {
+  test.setTimeout(240000);
+  await page.addInitScript(() => {
+    (window as any).layoutSteps = 0;
+    new MutationObserver((all) => {
+      if (all.some((m) => (m.target as Element).parentElement?.classList.contains('nodes'))) (window as any).layoutSteps += 1;
+    }).observe(document, { subtree: true, attributes: true, attributeFilter: ['transform'] });
+  });
+  await page.goto('/tests/notebook/graph-rest-harness.html?view=2d&nodes=200');
+  await expect(page.locator('.nodes > g')).toHaveCount(200, { timeout: 45000 });
+  const steps = () => page.evaluate(() => (window as any).layoutSteps as number);
+  await expect.poll(async () => {
+    const before = await steps();
+    await page.waitForTimeout(2000);
+    return (await steps()) - before;
+  }, { timeout: 120000, intervals: [100] }).toBe(0);
+  // Cooling all the way down draws about 95 steps, most of them moving nothing.
+  expect(await steps()).toBeGreaterThan(5);
+  expect(await steps()).toBeLessThan(75);
+});
+
 test('hovering a note still picks and highlights it', async ({ page }) => {
   test.setTimeout(240000);
   await page.emulateMedia({ reducedMotion: 'reduce' });

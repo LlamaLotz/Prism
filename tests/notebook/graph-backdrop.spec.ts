@@ -155,7 +155,7 @@ const nodeContrast = (page: Page, withGraph: Buffer, empty: Buffer) => page.eval
   [withGraph.toString('base64'), empty.toString('base64')] as const,
 );
 
-for (const view of ['3d', 'brain']) {
+for (const view of ['2d', '3d', 'brain']) {
   test(`${view}: nodes stand out against every scene in the light theme`, async ({ page }) => {
     test.setTimeout(420000);
     await page.emulateMedia({ reducedMotion: 'reduce' });
