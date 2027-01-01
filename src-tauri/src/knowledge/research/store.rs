@@ -87,6 +87,10 @@ fn read_pair(dir: &Path, sha: &str) -> Option<(SourceMeta, String)> {
     if meta.hash != sha || !matches_key(&meta, &text) {
         return None;
     }
+    // Earlier versions stored bot checks as pages.
+    if meta.extractor != PASSAGES_EXTRACTOR && super::fetch::blocked_page(&meta.title, &text) {
+        return None;
+    }
     Some((meta, text))
 }
 
@@ -116,6 +120,16 @@ pub(crate) fn cache_source(root: &Path, sha: &str) -> Option<(SourceMeta, String
 
 pub(crate) fn snapshot_source(root: &Path, sha: &str) -> Option<(SourceMeta, String)> {
     read_pair(&sources_dir(root), sha)
+}
+
+/// The stored text of a source, if there is any: a snapshot, else the cache.
+pub(crate) fn source(root: &Path, sha: &str) -> Option<(SourceMeta, String)> {
+    let holds_text = |(meta, text): &(SourceMeta, String)| {
+        meta.extractor != PASSAGES_EXTRACTOR || text.contains("\n> ")
+    };
+    snapshot_source(root, sha)
+        .filter(holds_text)
+        .or_else(|| cache_source(root, sha).filter(holds_text))
 }
 
 pub(crate) fn cache_exists(root: &Path, sha: &str) -> bool {
@@ -287,5 +301,27 @@ mod tests {
         assert_eq!(preview.chars, 25_000);
         assert_eq!(preview.text.chars().count(), 20_000);
         assert_eq!(preview.url.as_deref(), Some("https://example.com/article"));
+    }
+
+    #[test]
+    fn a_bot_check_cached_by_an_earlier_version_counts_as_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let wall = "Please enable JavaScript to proceed. A required part of this site couldn't load.";
+        let sha = key_sha(&super::super::rank::url_key("https://example.com/article")).unwrap().to_string();
+        let mut page = meta(wall);
+        page.extractor = PAGE_EXTRACTOR.into();
+        page.hash = sha.clone();
+        write_cache(root, &page, wall).unwrap();
+        assert!(cache_source(root, &sha).is_none());
+        assert!(source(root, &sha).is_none());
+        assert!(promote(root, &sha).is_err());
+        // A later read replaces it.
+        write_cache(root, &page, "The real article.").unwrap();
+        assert_eq!(source(root, &sha).unwrap().1, "The real article.");
+        // Passages with nothing in them are no text either.
+        page.extractor = PASSAGES_EXTRACTOR.into();
+        write_cache(root, &page, "The full page could not be read.\n").unwrap();
+        assert!(source(root, &sha).is_none());
     }
 }

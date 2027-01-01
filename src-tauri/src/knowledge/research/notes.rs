@@ -23,6 +23,12 @@ pub struct ResearchNotes {
     pub folder: String,
     /// Vault-relative paths of the notes written in this batch.
     pub paths: Vec<String>,
+    /// How many of them hold only a search excerpt.
+    #[serde(default)]
+    pub excerpts: usize,
+    /// Sources with no text at all, for which nothing was written.
+    #[serde(default)]
+    pub unread_keys: Vec<String>,
 }
 
 /// A resolved snapshot with its extracted text, ready to become a note.
@@ -251,23 +257,20 @@ fn dedupe_sources(sources: Vec<ResolvedSource>) -> Vec<ResolvedSource> {
 
 /// Resolves every key from the promoted snapshot first, then the cache. A
 /// notebook membership is deliberately not required.
-fn resolve_sources(root: &Path, keys: &[String]) -> Result<Vec<ResolvedSource>, String> {
+fn resolve_sources(root: &Path, keys: &[String]) -> Result<(Vec<ResolvedSource>, Vec<String>), String> {
     let mut sources = Vec::new();
+    let mut unread = Vec::new();
     for raw in keys {
         let key = crate::study::normalize_key(raw);
         let Some(sha) = store::key_sha(&key) else {
             return Err(format!("{key} is not a web source key"));
         };
-        let Some((meta, text)) =
-            store::snapshot_source(root, sha).or_else(|| store::cache_source(root, sha))
-        else {
-            return Err(format!(
-                "{key} is no longer available in the research cache"
-            ));
-        };
-        sources.push(ResolvedSource { meta, text });
+        match store::source(root, sha) {
+            Some((meta, text)) => sources.push(ResolvedSource { meta, text }),
+            None => unread.push(key),
+        }
     }
-    Ok(dedupe_sources(sources))
+    Ok((dedupe_sources(sources), unread))
 }
 
 /// Creates `Researched Sources/<folder>`, suffixing ` 2`, ` 3`, ... when the
@@ -308,7 +311,17 @@ pub(crate) fn prepare_notes(
     if keys.len() > MAX_BATCH {
         return Err("Save at most 100 sources at once".into());
     }
-    let sources = resolve_sources(root, keys)?;
+    let (sources, unread_keys) = resolve_sources(root, keys)?;
+    if sources.is_empty() {
+        return Ok(PreparedNotes {
+            result: ResearchNotes { folder: String::new(), paths: Vec::new(), excerpts: 0, unread_keys },
+            writes: Vec::new(),
+        });
+    }
+    let excerpts = sources
+        .iter()
+        .filter(|source| source.meta.extractor == store::PASSAGES_EXTRACTOR)
+        .count();
     let (folder, dir) = create_batch_folder(root, folder)?;
     let mut used = HashSet::new();
     let mut paths = Vec::with_capacity(sources.len());
@@ -325,7 +338,7 @@ pub(crate) fn prepare_notes(
         writes.push((path, content));
     }
     Ok(PreparedNotes {
-        result: ResearchNotes { folder, paths },
+        result: ResearchNotes { folder, paths, excerpts, unread_keys },
         writes,
     })
 }
@@ -374,7 +387,9 @@ fn research_create_notes_blocking(
     let _lock = operations::lock()?;
     crate::study::check(&app, &scope)?;
     let prepared = prepare_notes(&scope.root, &keys, &folder)?;
-    index_written(&app, &scope, &prepared.writes)?;
+    if !prepared.writes.is_empty() {
+        index_written(&app, &scope, &prepared.writes)?;
+    }
     Ok(prepared.result)
 }
 
@@ -982,5 +997,50 @@ mod tests {
         .unwrap();
         assert_eq!(written, prepared.writes[0].1);
         assert!(written.contains("retrieved: \"2023-11-14\""));
+    }
+
+    #[test]
+    fn a_mixed_save_writes_what_has_text_and_says_what_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let candidate = |url: &str, passages: &[&str]| super::super::Candidate {
+            key: super::super::rank::url_key(url),
+            title: url.rsplit('/').next().unwrap().into(),
+            url: url.into(),
+            domain: "example.com".into(),
+            snippet: String::new(),
+            extracted_chars: 0,
+            relevance: Default::default(),
+            duplicate_of: None,
+            why: String::new(),
+            n: Some(1),
+            published_at: None,
+            passages: passages.iter().map(|p| p.to_string()).collect(),
+            cited: false,
+            full_text: false,
+        };
+        let good = candidate("https://example.com/good", &["Words the search found."]);
+        let excerpt = candidate("https://example.com/excerpt", &["Evapotranspiration rose in summer."]);
+        let nothing = candidate("https://example.com/nothing", &[]);
+        let blocked = || Err(super::super::fetch::BLOCKED.to_string());
+        super::super::cache_candidate(&root, &good, Ok("The whole article.".into())).unwrap();
+        super::super::cache_candidate(&root, &excerpt, blocked()).unwrap();
+        super::super::cache_candidate(&root, &nothing, blocked()).unwrap();
+
+        let keys = [good.key.clone(), excerpt.key.clone(), nothing.key.clone()];
+        let saved = prepare_notes(&root, &keys, "Batch").unwrap().result;
+        assert_eq!(saved.paths, ["Researched Sources/Batch/good.md", "Researched Sources/Batch/excerpt.md"]);
+        assert_eq!(saved.excerpts, 1);
+        assert_eq!(saved.unread_keys, [nothing.key.clone()]);
+        let note = std::fs::read_to_string(root.join(&saved.paths[1])).unwrap();
+        assert!(note.starts_with("---\ntitle: \"excerpt\"\nsource: \"https://example.com/excerpt\"\n"), "{note}");
+        assert!(note.contains("This is an excerpt from search results, because the site did not let Prism read the page.\n"), "{note}");
+        assert!(note.contains("> Evapotranspiration rose in summer."));
+        assert_eq!(note_source(&root.join(&saved.paths[1])).as_deref(), Some("https://example.com/excerpt"));
+
+        let none = prepare_notes(&root, std::slice::from_ref(&nothing.key), "Empty").unwrap();
+        assert!(none.result.paths.is_empty() && none.writes.is_empty());
+        assert_eq!(none.result.unread_keys, [nothing.key]);
+        assert!(!root.join("Researched Sources/Empty").exists());
     }
 }

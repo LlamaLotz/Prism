@@ -194,7 +194,23 @@ fn load_session(root: &Path, session_id: &str) -> Result<ResearchSession, String
     let path = session_path(root, session_id)?;
     let raw = std::fs::read_to_string(path)
         .map_err(|_| "Research session not found".to_string())?;
-    serde_json::from_str(&raw).map_err(|_| "Research session is unreadable".to_string())
+    let mut session: ResearchSession =
+        serde_json::from_str(&raw).map_err(|_| "Research session is unreadable".to_string())?;
+    session.candidates.iter_mut().for_each(tidy_candidate);
+    Ok(session)
+}
+
+/// Sessions saved earlier hold provider text as it came.
+fn tidy_candidate(candidate: &mut Candidate) {
+    candidate.title = providers::strip_markup(&candidate.title).trim().into();
+    candidate.snippet = providers::strip_markup(&candidate.snippet).trim().into();
+    for passage in &mut candidate.passages {
+        *passage = providers::strip_markup(passage).trim().into();
+    }
+    candidate.passages.retain(|passage| !passage.trim().is_empty() && !fetch::wall_passage(passage));
+    if fetch::wall_passage(&candidate.snippet) {
+        candidate.snippet.clear();
+    }
 }
 
 /// Marks a session whose run ended without saying so.
@@ -236,7 +252,13 @@ fn stored_candidates(root: &Path, keys: &HashSet<String>) -> Vec<Candidate> {
             }
         }
     }
-    found.into_values().map(|(_, candidate)| candidate).collect()
+    found
+        .into_values()
+        .map(|(_, mut candidate)| {
+            tidy_candidate(&mut candidate);
+            candidate
+        })
+        .collect()
 }
 
 fn stored_candidate(root: &Path, key: &str) -> Option<Candidate> {
@@ -886,9 +908,12 @@ pub async fn research_search_status(app: tauri::AppHandle) -> Result<SearchStatu
 
 /// What is stored for a source whose page could not be read.
 fn passages_text(candidate: &Candidate, reason: &str) -> String {
-    let mut text = format!(
-        "Only the passages found by the search are saved here. The full page could not be read ({reason}).\n"
-    );
+    let refused = reason == fetch::BLOCKED || reason.contains("returned HTTP");
+    let mut text = if refused {
+        "This is an excerpt from search results, because the site did not let Prism read the page.\n".to_string()
+    } else {
+        format!("Only the passages found by the search are saved here. The full page could not be read ({reason}).\n")
+    };
     for passage in &candidate.passages {
         text.push('\n');
         for line in passage.lines() {
@@ -908,6 +933,8 @@ fn cache_candidate(
     let sha = store::key_sha(&candidate.key).ok_or("Not a web source")?;
     let (text, extractor) = match page {
         Ok(text) => (text, store::PAGE_EXTRACTOR),
+        // Nothing to keep: the source counts as unread.
+        Err(_) if candidate.passages.is_empty() => return Ok(()),
         Err(reason) => (passages_text(candidate, &reason), store::PASSAGES_EXTRACTOR),
     };
     let meta = store::SourceMeta {
@@ -948,17 +975,28 @@ pub(crate) async fn materialise(
     if missing.is_empty() {
         return Ok(());
     }
-    let addresses = missing.iter().map(|c| c.url.as_str()).collect::<Vec<_>>().join("\n");
-    let allowed = models::authorize_async_scoped(
-        app,
-        "The web pages of the sources you are saving",
-        "WEB_FETCH",
-        &addresses,
-        false,
-        false,
-        Some(&format!("save:{}", uuid::Uuid::new_v4())),
-    )
-    .await;
+    let addresses = missing
+        .iter()
+        .map(|c| c.url.as_str())
+        .filter(|url| reqwest::Url::parse(url).is_ok_and(|url| fetch::refuse_local(&url).is_ok()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let allowed = if addresses.is_empty() {
+        // Nothing that may be opened; `read_url` refuses each.
+        Ok(())
+    } else {
+        models::authorize_async_scoped(
+            app,
+            "The web pages of the sources you are saving",
+            "WEB_FETCH",
+            &addresses,
+            false,
+            false,
+            Some(&format!("save:{}", uuid::Uuid::new_v4())),
+        )
+        .await
+        .map(|_| ())
+    };
     for batch in missing.chunks(6) {
         let pages: Vec<_> = batch
             .iter()
@@ -1005,24 +1043,43 @@ fn research_add_sources_blocking(
     crate::study::check(&app, &scope)?;
     let library = crate::study::db(&scope)?;
     crate::study::collection(&library, &collection_id)?;
+    add_to_notebook(&scope.root, &library, &collection_id, keys)
+}
+
+/// Adds the sources that have text. The reply is the notebook, with how many
+/// hold only a search excerpt and which could not be read.
+fn add_to_notebook(
+    root: &Path,
+    library: &rusqlite::Connection,
+    collection_id: &str,
+    keys: Vec<String>,
+) -> Result<Value, String> {
     let mut normalized = Vec::new();
+    let mut unread = Vec::new();
+    let mut excerpts = 0;
     for key in keys {
         let key = crate::study::normalize_key(&key);
         let Some(sha) = store::key_sha(&key) else {
             return Err(format!("{key} is not a web source key"));
         };
-        if !store::snapshot_exists(&scope.root, sha) {
-            if store::cache_exists(&scope.root, sha) {
-                store::promote(&scope.root, sha)?;
-            } else {
-                return Err(format!(
-                    "{key} is no longer available in the research cache"
-                ));
-            }
+        let Some((meta, _)) = store::source(root, sha) else {
+            unread.push(key);
+            continue;
+        };
+        if !store::snapshot_exists(root, sha) {
+            store::promote(root, sha)?;
         }
+        excerpts += usize::from(meta.extractor == store::PASSAGES_EXTRACTOR);
         normalized.push(key);
     }
-    crate::study::append_source_ids(&library, &collection_id, &normalized)
+    let mut notebook = if normalized.is_empty() {
+        crate::study::collection(library, collection_id)?
+    } else {
+        crate::study::append_source_ids(library, collection_id, &normalized)?
+    };
+    notebook["excerpts"] = json!(excerpts);
+    notebook["unreadKeys"] = json!(unread);
+    Ok(notebook)
 }
 
 /// The form two addresses of one page share.
@@ -1294,7 +1351,7 @@ mod tests {
         }];
         save_session(&root, &session).unwrap();
         let key = rank::url_key(url);
-        assert_eq!(preview(&root, &key).unwrap().text, "Exact words <img src=x>");
+        assert_eq!(preview(&root, &key).unwrap().text, "Exact words");
         cache_candidate(&root, &session.candidates[0], Err("HTTP 403".into())).unwrap();
         let (meta, text) = store::cache_source(&root, store::key_sha(&key).unwrap()).unwrap();
         assert_eq!(meta.extractor, store::PASSAGES_EXTRACTOR);
@@ -1336,5 +1393,54 @@ mod tests {
             assert!(text.contains(name), "{name}: {text}");
         }
         assert!(!consent_destination("", false).contains("SearXNG"));
+    }
+
+    #[test]
+    fn a_session_saved_earlier_opens_without_markup_or_walls() {
+        let (_dir, root) = root();
+        let mut old = session();
+        old.candidates = vec![serde_json::from_value(json!({
+            "key": "web:abc", "title": "Water &amp; soil", "url": "https://a.example/", "domain": "a.example",
+            "snippet": "evapotranspiration <sup>19</sup> , which", "extractedChars": 0, "relevance": Relevance::default(),
+            "duplicateOf": null, "why": "", "n": 1, "fullText": false,
+            "passages": ["evapotranspiration <sup>19</sup> , which", "Please enable JavaScript to proceed."],
+        }))
+        .unwrap()];
+        save_session(&root, &old).unwrap();
+        let stored = load_session(&root, &old.session_id).unwrap();
+        assert_eq!(stored.candidates[0].title, "Water & soil");
+        assert_eq!(stored.candidates[0].snippet, "evapotranspiration, which");
+        assert_eq!(stored.candidates[0].passages, ["evapotranspiration, which"]);
+        assert_eq!(earlier(&root, &stored, false).sources[0].excerpts, ["evapotranspiration, which"]);
+    }
+
+    #[test]
+    fn a_notebook_gets_the_sources_with_text_and_hears_about_the_rest() {
+        let (_dir, root) = root();
+        let scope = knowledge::Scope { root: root.clone(), vault_id: "vault".into(), generation: String::new() };
+        let library = crate::study::db(&scope).unwrap();
+        library
+            .execute(
+                "INSERT INTO collections(id,title) VALUES('book','Book')",
+                [],
+            )
+            .unwrap();
+        let mut read = Candidate {
+            key: rank::url_key("https://example.com/a"),
+            url: "https://example.com/a".into(),
+            title: "A".into(),
+            ..serde_json::from_value(json!({
+                "key": "", "title": "", "url": "", "domain": "example.com", "snippet": "", "extractedChars": 0,
+                "relevance": Relevance::default(), "duplicateOf": null, "why": "",
+            }))
+            .unwrap()
+        };
+        read.passages = vec!["Found words.".into()];
+        cache_candidate(&root, &read, Err(fetch::BLOCKED.into())).unwrap();
+        let unread = rank::url_key("https://example.com/b");
+        let reply = add_to_notebook(&root, &library, "book", vec![read.key.clone(), unread.clone()]).unwrap();
+        assert_eq!(reply["sourceIds"], json!([read.key]));
+        assert_eq!(reply["excerpts"], 1);
+        assert_eq!(reply["unreadKeys"], json!([unread]));
     }
 }
