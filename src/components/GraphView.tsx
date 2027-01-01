@@ -1598,22 +1598,22 @@ export const GraphView: React.FC<GraphViewProps> = ({
         <div data-graph-legend className="absolute bottom-4 left-4 bg-slate-900/90 border border-slate-800/80 px-3.5 py-2.5 rounded-xl shadow-lg text-xs space-y-1.5 backdrop-blur-md z-10">
           <span className="font-semibold text-slate-400 block mb-1">GRAPH LEGEND</span>
           <div className="flex items-center gap-2">
-            <div className="w-2.5 h-2.5 rounded-full bg-brand-500 border border-white" />
+            <div className="w-2.5 h-2.5 rounded-full border border-white" style={{ backgroundColor: nodeInk(COLOR_ACTIVE, themeMode === 'light') }} />
             <span className="text-slate-200">Active Note</span>
           </div>
           <div className="flex items-center gap-2">
-            <div className="w-2.5 h-2.5 rounded-full bg-brand-400 border border-brand-700" />
+            <div className="w-2.5 h-2.5 rounded-full border border-brand-700" style={{ backgroundColor: nodeInk(COLOR_EXISTS, themeMode === 'light') }} />
             <span className="text-slate-200">Existing Notes</span>
           </div>
           {hasFolders && (
             <div className="flex items-center gap-2">
-              <div className="w-2.5 h-2.5 rounded-full border border-white/60" style={{ backgroundColor: '#a78bfa' }} />
+              <div className="w-2.5 h-2.5 rounded-full border border-white/60" style={{ backgroundColor: nodeInk('#a78bfa', themeMode === 'light') }} />
               <span className="text-slate-200">Folders</span>
             </div>
           )}
           {hasTopics && (
             <div className="flex items-center gap-2">
-              <div className="w-2.5 h-2.5 rounded-full border border-white/60" style={{ backgroundColor: TOPIC_COLOR }} />
+              <div className="w-2.5 h-2.5 rounded-full border border-white/60" style={{ backgroundColor: nodeInk(TOPIC_COLOR, themeMode === 'light') }} />
               <span className="text-slate-200">Topics (@tag)</span>
             </div>
           )}

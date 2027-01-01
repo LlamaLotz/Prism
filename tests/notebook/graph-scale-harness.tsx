@@ -246,6 +246,7 @@ function Fixture() {
         activeNote={activeNote}
         onSelectNoteByTitle={(id) => selected.push(id)}
         backgroundPattern="solid"
+        themeMode={query.get('mode') === 'light' ? 'light' : 'dark'}
         defaultGraphMode={query.get('view') ? '3d' : '2d'}
         graph3dStyle={query.get('view') === '3d' ? 'regular' : 'brain'}
         persistNodePositions={query.has('old-layout')}

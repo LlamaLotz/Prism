@@ -46,3 +46,15 @@ test('the notebook caption sits under the books and its idle arrow is off', asyn
   const button = (await caption.getByRole('button', { name: 'Previous notebook' }).boundingBox())!;
   expect(button.x - (await left('.notebook-covers--books'))).toBeLessThan(24);
 });
+
+for (const mode of ['light', 'dark']) {
+  test(`the graph legend dot has the colour of the notes, ${mode}`, async ({ page }) => {
+    await page.goto(`/tests/notebook/graph-scale-harness.html?graph=20&mode=${mode}`);
+    const note = page.locator('g.nodes circle.node-circle').first();
+    await expect(note).toBeAttached({ timeout: 45000 });
+    // As rgb, whichever way each was written.
+    const fill = await note.evaluate((el) => getComputedStyle(el).fill);
+    const dot = page.locator('[data-graph-legend]').getByText('Existing Notes').locator('xpath=preceding-sibling::div');
+    await expect(dot).toHaveCSS('background-color', fill);
+  });
+}
