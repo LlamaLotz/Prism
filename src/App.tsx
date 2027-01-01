@@ -6247,6 +6247,18 @@ export default function App() {
     }
   };
 
+  // A citation clicked in a chat answer.
+  const openCitationRef = useRef(handleWikiLinkClick);
+  openCitationRef.current = handleWikiLinkClick;
+  useEffect(() => {
+    const open = (event: Event) => {
+      const { path, blockId, line } = (event as CustomEvent<{ path: string; blockId?: string; line?: number }>).detail;
+      void openCitationRef.current(path, blockId, line);
+    };
+    window.addEventListener('prism-open-citation', open);
+    return () => window.removeEventListener('prism-open-citation', open);
+  }, []);
+
   // Open any note by path/title/reference, including notes whose sidebar page
   // has not been loaded into the local `notes` array (paged vaults).
   const openNoteByRef = async (rawRef: string): Promise<NoteFile | null> => {
