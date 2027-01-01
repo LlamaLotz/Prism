@@ -20,6 +20,8 @@ interface SplashScreenProps {
   onFinish: () => void;
   /** Custom app icon id from the rainbow logo registry; empty until settings load. */
   logo?: string;
+  /** Called once the first picture is on screen: a video frame, or the still logo. */
+  onFirstFrame?: () => void;
 }
 
 /** No frame this long after the first paint: show the still logo instead. */
@@ -45,7 +47,7 @@ function initialFallback(reducedMotion: boolean, id: string | null): Fallback | 
  * with WebGL at startup. Whenever the recording cannot play, the still logo
  * fades in and the splash behaves as if the entrance had finished.
  */
-export function SplashScreen({ isLoading, onFadeStart, onFinish, logo }: SplashScreenProps) {
+export function SplashScreen({ isLoading, onFadeStart, onFinish, logo, onFirstFrame }: SplashScreenProps) {
   const [fade, setFade] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const prefersReducedMotion = usePrefersReducedMotion();
@@ -65,6 +67,12 @@ export function SplashScreen({ isLoading, onFadeStart, onFinish, logo }: SplashS
   );
   const presentation: Presentation = fallback ? 'rest' : playback;
   const introDone = presentation === 'rest';
+  // Until a frame was presented the video box may be painted white, so it stays unseen.
+  const [presented, setPresented] = useState(false);
+  const onScreen = presented || fallback !== null;
+  useEffect(() => {
+    if (onScreen) onFirstFrame?.();
+  }, [onScreen, onFirstFrame]);
 
   if (logo && logo !== chosen && (playback === 'loading' || fallback)) {
     setChosen(logo);
@@ -96,6 +104,9 @@ export function SplashScreen({ isLoading, onFadeStart, onFinish, logo }: SplashS
     if (!video || !videoUrl) return;
     let cancelled = false;
     video.muted = true;
+    video.requestVideoFrameCallback?.(() => {
+      if (!cancelled) setPresented(true);
+    });
     loadSplashVideo(videoUrl).then(
       (source) => {
         if (cancelled) return;
@@ -209,8 +220,15 @@ export function SplashScreen({ isLoading, onFadeStart, onFinish, logo }: SplashS
             preload="auto"
             disablePictureInPicture
             disableRemotePlayback
-            onPlaying={() => setPlayback('playing')}
-            onEnded={() => setPlayback('rest')}
+            data-presented={presented ? 'true' : 'false'}
+            onPlaying={() => {
+              setPlayback('playing');
+              if (!videoRef.current?.requestVideoFrameCallback) setPresented(true);
+            }}
+            onEnded={() => {
+              setPlayback('rest');
+              setPresented(true);
+            }}
             onError={() => giveUp('error')}
           />
         )}

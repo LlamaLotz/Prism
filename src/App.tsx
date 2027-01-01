@@ -1,10 +1,11 @@
+import './viewStyles';
 import { PdfWorkspace } from './components/editor/PdfWorkspace';
 import { noteGraph } from './services/folderGraph';
 import { MoveNoteDialog } from './components/FolderPicker';
 import { relocateNote } from './services/editorRelocation';
-import { StudyWorkspace } from './components/study/StudyWorkspace';
+import { AssistantWorkspace, BatchImportReview, Editor, GraphViewContainer, IngestModal, SettingsPage, StudyWorkspace, TopicsView, preloadViewsWhenIdle } from './components/lazyViews';
+import { preload3D } from './components/graph/lazy3D';
 import { hasUnsavedMaterials } from './components/study/materialSession';
-import { AssistantWorkspace } from './components/study/AssistantWorkspace';
 import { activeSharedChat, sharedStudy, study, type Collection } from './services/study';
 import { ModelServiceRecovery } from './components/ModelServiceRecovery';
 import { TraceProvider } from './components/trace/TraceProvider';
@@ -30,15 +31,11 @@ import {
 import { APP_PAGES, EMPTY_SOURCE_CHOOSER_STATE, normalizeVaultPath, vaultPathsEqual, type AppPage, type NotebookResearchRequest, type NotebookSourceChooserActions, type NotebookSourceChooserState, type StudyMissingSourcesEvent } from './types';
 import { normalizeSourcePath } from './utils/sourcePaths';
 import { Sidebar } from './components/Sidebar';
-import { Editor } from './components/Editor';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { GraphViewContainer } from './components/GraphViewContainer';
-import { TopicsView } from './components/TopicsView';
 import type { ChatModelPicker } from './components/study/SharedChat';
 import type { ModelPickerOption } from './components/ui/ModelPicker';
-import { SettingsPage, type SectionId } from './components/SettingsPage';
-import { IngestModal, type IngestRequest } from './components/IngestModal';
-import { BatchImportReview } from './components/BatchImportReview';
+import type { SectionId } from './components/SettingsPage';
+import type { IngestRequest } from './components/IngestModal';
 import { IngestionLogPanel } from './components/IngestionLogPanel';
 import { useIngestion } from './services/ingestionStore';
 import { AppSettings, SettingsApplyError, NoteFile, GraphNode, GraphLink, GraphPayload, tauriAPI } from './types';
@@ -112,7 +109,7 @@ import { createErrorDetails, createRawErrorDetails, errorDialogMessage } from '.
 import { documents, type BatchPrepareResult } from './services/documents';
 import { DocumentImports } from './components/DocumentImports';
 import { RuntimeActivity, JobsButton } from './components/RuntimeActivity';
-import { SplashScreen } from './components/SplashScreen';
+import { splashStore, useSplash } from './components/splashStore';
 import { UpdateBanner } from './components/UpdateBanner';
 import { PanelLeftOpen } from './components/icons';
 import { ToastCenter } from './components/ui/ToastCenter';
@@ -410,6 +407,21 @@ function deepMergeSettings<T>(defaults: T, overrides: Partial<T>): T {
     }
   }
   return out;
+}
+
+/** The agent acts on a view as soon as it has opened it, so load its code first. */
+async function loadViewsFor(target: string): Promise<void> {
+  const views =
+    target === 'settings' ? [SettingsPage]
+    : target === 'ingest' ? [IngestModal]
+    : target === 'notebook' ? [StudyWorkspace]
+    : target === 'topics' ? [TopicsView]
+    : target === 'graph' || target === 'graph3d' ? [GraphViewContainer]
+    : target === 'split' ? [Editor, GraphViewContainer]
+    : [];
+  if (target === 'graph3d') preload3D();
+  // A view that cannot load shows its own error once it is opened.
+  await Promise.all(views.map((view) => view.preload())).catch(() => {});
 }
 
 export default function App() {
@@ -1022,15 +1034,23 @@ export default function App() {
   // false and the splash finishes its intro (plus a shine if it was waiting)
   // before fading out.
   const [isBooting, setIsBooting] = useState(true);
-  const [splashVisible, setSplashVisible] = useState(true);
+  // The splash is outside this tree (SplashShell); it is driven through splashStore.
+  const splash = useSplash();
+  // Copied into state, so the work that waits for it starts only after the
+  // splash is off the screen and not inside the commit that removes it.
   const [splashGone, setSplashGone] = useState(false);
+  useEffect(() => { if (splash.gone) setSplashGone(true); }, [splash.gone]);
   const splashGoneRef = useRef(false);
+  splashGoneRef.current = splashGone;
   const [vaultReady, setVaultReady] = useState(false);
   // True once the splash starts fading out: the live app shell beneath it
   // crossfades in from blur + slight scale, then settles to remove the filter
   // and transform containing blocks.
-  const [splashReveal, setSplashReveal] = useState(false);
+  const splashReveal = splash.revealed;
   const [splashSettled, setSplashSettled] = useState(false);
+  // The app tree waits for the settings: it is keyed by the vault path, so
+  // mounting it before they arrive would mount it twice.
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
   const settingsReadyRef = useRef(false);
   const vaultReadyRef = useRef(false);
   const bootReadyRef = useRef(false);
@@ -1064,16 +1084,16 @@ export default function App() {
   // fade-out instead of snapping off abruptly.
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      if (splashGoneRef.current) return;
+      if (splashStore.get().gone) return;
       console.warn('[splash] Hard timeout - releasing splash fade');
       bootReadyRef.current = true;
       setIsBooting(false);
       // If the splash component cannot complete its own fade, unmount it only
       // after the fade window so the hard limit still fades instead of cutting.
       window.setTimeout(() => {
-        if (splashGoneRef.current) return;
-        setSplashReveal(true);
-        finishSplash();
+        if (splashStore.get().gone) return;
+        splashStore.reveal();
+        splashStore.finish();
       }, 1600);
     }, 15_000);
     hardLimitTimerRef.current = timer;
@@ -1081,11 +1101,25 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const finishSplash = () => {
-    setSplashVisible(false);
-    splashGoneRef.current = true;
-    setSplashGone(true);
-  };
+  // The editor is on the first screen: fetch it after the splash has painted.
+  // The other views follow once the splash is gone.
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => { void Editor.preload().catch(() => {}); });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+  useEffect(() => {
+    if (!splashGone) return;
+    const settings = settingsRef.current;
+    const mode = localStorage.getItem('prism_graph_mode') ?? settings.appearance.defaultGraphMode;
+    return preloadViewsWhenIdle(mode === '3d');
+  }, [splashGone]);
+
+  useEffect(() => {
+    splashStore.set({
+      loading: isBooting,
+      logo: settingsLoaded ? settings.appearance.appIcon || undefined : undefined,
+    });
+  }, [isBooting, settingsLoaded, settings.appearance.appIcon]);
 
   // Layout views: 'editor' | 'graph' | 'split' | 'topics'. Startup lands on
   // Notes by default with the AI panel minimized — the toolbar
@@ -1231,6 +1265,12 @@ export default function App() {
   const showGraphPane =
     layout === 'graph' ||
     (layout === 'split' && (splitPair === 'editor+graph' || splitPair === 'graph+topics'));
+  // Someone looking at the graph may switch it to 3D next.
+  useEffect(() => {
+    if (!showGraphPane || !splashGone) return;
+    const timer = window.setTimeout(preload3D, 1500);
+    return () => window.clearTimeout(timer);
+  }, [showGraphPane, splashGone]);
   graphVisibleRef.current = showGraphPane;
   const showTopicsPane =
     layout === 'topics' ||
@@ -2195,6 +2235,7 @@ export default function App() {
         });
       }
       setSettings(merged);
+      setSettingsLoaded(true);
 
       // Settings own the vault path; once loaded the splash can proceed if
       // there's no vault to index (otherwise it waits for the first sidebar page).
@@ -6391,6 +6432,7 @@ export default function App() {
   useEffect(() => appController.registerAppBridge({
     navigate: async (page, options) => {
       const live = appBridgeLiveRef.current;
+      await loadViewsFor(page);
       if (page === 'settings') {
         const tab = options?.settingsTab;
         const valid: SectionId[] = ['general', 'ai', 'appearance', 'graph', 'editor', 'linking', 'system'];
@@ -6447,12 +6489,16 @@ export default function App() {
     setPanel: async (panel, open) => {
       const live = appBridgeLiveRef.current;
       if (panel === 'sidebar') live.setSidebarCollapsed(!open);
-      else if (panel === 'aiAssistant') live.setShowAICoPilot(open);
+      else if (panel === 'aiAssistant') {
+        if (open) await AssistantWorkspace.preload().catch(() => {});
+        live.setShowAICoPilot(open);
+      }
       else if (panel === 'ingestionLogs') live.setIngestionHidden(!open);
       else throw new Error(`Panel "${panel}" is handled by another surface.`);
     },
     openModal: async (modal, payload = {}) => {
       const live = appBridgeLiveRef.current;
+      await loadViewsFor(modal === 'new_notebook' ? 'notebook' : modal);
       if (modal === 'ingest') live.setIsIngestModalOpen(true);
       else if (modal === 'settings') {
         const tab = String(payload.section ?? payload.tab ?? payload.settingsTab ?? 'general');
@@ -6496,6 +6542,10 @@ export default function App() {
     },
   }), []);
 
+  // Nothing to show under the splash yet. The 15s limit above still reveals the
+  // app if the settings never arrive.
+  if (!settingsLoaded && isBooting) return null;
+
   return (
     <DocumentImports folders={folders} vaultPath={settings.vaultPath} key={settings.vaultPath} request={documentReviewRequest?.vault === settings.vaultPath ? documentReviewRequest : null} onPublished={() => { void handleAgentVaultChanged(); }} onRequestHandled={() => setDocumentReviewRequest(null)}>
     <RuntimeActivity>
@@ -6513,7 +6563,7 @@ export default function App() {
         </Suspense>
       )}
       {/* The live app shell mounts behind the splash as soon as boot completes
-          (or the reveal starts), while <SplashScreen /> stays overlaid on top.
+          (or the reveal starts), while the splash stays overlaid on top.
           This lets the shell crossfade in from blur + scale instead of cutting
           abruptly from a dead black frame. */}
       {(!isBooting || splashReveal) && (
@@ -6816,7 +6866,7 @@ export default function App() {
             onResizeStart={() => { setPanelDragging(true); setPanelAnimating(false); }} onResizeEnd={(w, changed) => finishPanelResize('ai', w, changed)} className="sidebar-resizer-left" />}
           <div className="ai-panel-clip">
           <MaterialSurface className="h-full ai-panel sidebar-content">
-          <AssistantWorkspace expanded={expandedAI} autoExpanded={windowWidth < 1000} onExpand={toggleAIExpansion} onCollapse={closeAI} config={settings.omniRoute} onConfigChange={handleProviderConfigChange} modelPicker={chatModelPicker} onVaultChanged={handleAgentVaultChanged} key={settings.vaultPath} vaultPath={settings.vaultPath} openRequest={copilotOpenRequest}
+          <AssistantWorkspace wanted={showAICoPilot} expanded={expandedAI} autoExpanded={windowWidth < 1000} onExpand={toggleAIExpansion} onCollapse={closeAI} config={settings.omniRoute} onConfigChange={handleProviderConfigChange} modelPicker={chatModelPicker} onVaultChanged={handleAgentVaultChanged} key={settings.vaultPath} vaultPath={settings.vaultPath} openRequest={copilotOpenRequest}
             onConsumed={() => setCopilotOpenRequest(null)}
             onOpenSettings={() => openSettings('ai')}
             onViewTraceInGraph={() => {
@@ -6903,16 +6953,6 @@ export default function App() {
       <UpdateBanner />
       <AgentHud />
       <ToastCenter />
-
-      {/* Startup splash overlay (fades out once boot completes) */}
-      {splashVisible && (
-        <SplashScreen
-          isLoading={isBooting}
-          onFadeStart={() => setSplashReveal(true)}
-          onFinish={finishSplash}
-          logo={settings.appearance.appIcon || undefined}
-        />
-      )}
     </div>
     </TraceProvider>
     </RuntimeActivity>

@@ -8,8 +8,8 @@ import { Box, ChevronDown, Layers, Square, X, FileText, Columns2, Sparkles, Book
 import type { ContextMenuEntry } from '../services/contextMenuBus';
 import type { Collection } from '../services/study';
 import { GraphView, setGraphPalette as setPalette2D } from './GraphView';
-import { GraphView3D, setGraphPalette as setPalette3D } from './GraphView3D';
-import { GraphBrain3D, type BrainDisplay } from './graph/GraphBrain3D';
+import { GraphView3D, GraphBrain3D, setGraphPalette3D as setPalette3D } from './graph/lazy3D';
+import type { BrainDisplay } from './graph/GraphBrain3D';
 import { GraphStatus } from './graph/GraphStatus';
 import { RetrievalTraceOverlay } from './trace/RetrievalTraceOverlay';
 import type { BackdropLook, BackdropScene } from './backdrop/scenes';

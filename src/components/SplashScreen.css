@@ -1,6 +1,31 @@
+/* This file comes with the first script, before the app's stylesheet: it must
+   stand on its own. */
+html.splash-mode,
+body.splash-mode,
+body.splash-mode #root {
+  margin: 0;
+  width: 100vw;
+  height: 100vh;
+  background: #000;
+  color-scheme: dark;
+}
+
+body.splash-mode {
+  overflow: hidden;
+  color: #fff;
+}
+
 /* Splash exit crossfade: the logo overlay fades out while the live app shell
    beneath transitions from blur + slight scale to sharp and settled. */
 .splash-screen-container {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000;
+  -webkit-font-smoothing: antialiased;
   transition:
     opacity 420ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -9,6 +34,11 @@
   .splash-screen-container {
     transition-duration: 150ms;
   }
+}
+
+.splash-screen-container[data-fading='true'] {
+  opacity: 0;
+  pointer-events: none;
 }
 
 /* The recorded square (336px at full size), scaled like fit() in the Liquid
@@ -23,6 +53,10 @@
     calc(min(90vw, 48rem) * 336 / 486),
     calc(max(16rem, min(480px, 100vh - 6rem)) * 336 / 384)
   );
+}
+
+.splash-video[data-presented='false'] {
+  opacity: 0;
 }
 
 .splash-video,
@@ -140,11 +174,48 @@
   position: absolute;
   right: 1.25rem;
   bottom: 1rem;
-  font-family: var(--font-mono);
+  /* Not a theme font: those arrive with the app's stylesheet. */
+  font-family: ui-monospace, Consolas, monospace;
   font-size: 11px;
   line-height: 1.2;
   letter-spacing: 0.12em;
   color: rgba(255, 255, 255, 0.5);
   pointer-events: none;
   user-select: none;
+}
+
+/* Shown instead of the splash when the app itself cannot be loaded. */
+.boot-error {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  background: #000;
+  color: #fff;
+  font-family: system-ui, sans-serif;
+  text-align: center;
+}
+
+.boot-error h1 {
+  margin: 0;
+  font-size: 1.125rem;
+}
+
+.boot-error p {
+  margin: 0;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.boot-error button {
+  margin-top: 0.75rem;
+  padding: 0.5rem 1.25rem;
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  border-radius: 0.375rem;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
 }
