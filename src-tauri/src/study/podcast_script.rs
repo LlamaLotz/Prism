@@ -6,6 +6,17 @@
 //! until the episode is long enough.
 use super::podcast_tts::spoken_text;
 use super::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+/// Usable replies of a run, by what was asked.
+type Finished = RefCell<HashMap<String, String>>;
+
+/// Episodes that broke off, so that Retry goes on where they stopped. Kept
+/// in memory: closing Prism forgets them.
+static UNFINISHED: std::sync::Mutex<Vec<(String, HashMap<String, String>)>> =
+    std::sync::Mutex::new(Vec::new());
+const MAX_UNFINISHED: usize = 4;
 
 /// Asks the model: `(system, user) -> reply`.
 pub(crate) type Ask<'a> = dyn Fn(String, String) -> Result<String, String> + 'a;
@@ -72,18 +83,28 @@ fn script_minutes(requested: Option<f64>, source_words: usize) -> f64 {
         .clamp(MIN_SCRIPT_MINUTES, MAX_SCRIPT_MINUTES)
 }
 
-/// Asks once more when a reply cannot be used, telling the model why.
-fn ask_json<T>(ask: &Ask, user: String, read: impl Fn(&Value) -> Result<T, String>) -> Result<T, String> {
-    let attempt = |user: String| -> Result<Result<T, String>, String> {
-        let reply = ask(RULES.to_string(), user)?;
-        Ok(artifacts::parse(&reply).and_then(|value| read(&value)))
-    };
-    match attempt(user.clone())? {
-        Ok(value) => Ok(value),
-        Err(problem) => attempt(format!(
-            "{user}\n\nYour previous reply could not be used ({problem}). Return only the JSON object described above."
-        ))?,
+/// Asks once more when a reply cannot be used, telling the model why. A step
+/// that an earlier try of this run finished is not asked again.
+fn ask_json<T>(ask: &Ask, finished: &Finished, user: String, read: impl Fn(&Value) -> Result<T, String>) -> Result<T, String> {
+    let understand = |reply: &str| artifacts::parse(reply).and_then(|value| read(&value));
+    let step = knowledge::blocks::hash(&user);
+    if let Some(reply) = finished.borrow().get(&step) {
+        if let Ok(value) = understand(reply) {
+            return Ok(value);
+        }
     }
+    let mut reply = ask(RULES.to_string(), user.clone())?;
+    let value = match understand(&reply) {
+        Ok(value) => value,
+        Err(problem) => {
+            reply = ask(RULES.to_string(), format!(
+                "{user}\n\nYour previous reply could not be used ({problem}). Return only the JSON object described above."
+            ))?;
+            understand(&reply)?
+        }
+    };
+    finished.borrow_mut().insert(step, reply);
+    Ok(value)
 }
 
 fn trimmed<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -114,7 +135,7 @@ fn read_speakers(value: &Value) -> Vec<Value> {
     speakers
 }
 
-fn outline(sources: &[Source], instructions: &str, ask: &Ask) -> Result<Outline, String> {
+fn outline(sources: &[Source], instructions: &str, ask: &Ask, finished: &Finished) -> Result<Outline, String> {
     let source_words: usize = sources.iter().map(|source| count_words(&source.text)).sum();
     let planned = script_minutes(None, source_words);
     let (text, _) = context(sources, instructions, CONTEXT_CHARS);
@@ -130,7 +151,7 @@ Listener's instructions: {instructions}
 
 {text}"#
     );
-    ask_json(ask, user, |value| {
+    ask_json(ask, finished, user, |value| {
         let chapters: Vec<Chapter> = value["chapters"]
             .as_array()
             .into_iter()
@@ -167,6 +188,7 @@ struct Writer<'a> {
     instructions: &'a str,
     outline: Outline,
     ask: &'a Ask<'a>,
+    finished: &'a Finished,
     segments: Vec<Value>,
     source_ids: Vec<String>,
     words: usize,
@@ -270,7 +292,7 @@ Listener's instructions: {}
             json!(self.outline.speakers),
             self.instructions,
         );
-        let (segments, ids) = ask_json(self.ask, user, |value| self.read_segments(value))?;
+        let (segments, ids) = ask_json(self.ask, self.finished, user, |value| self.read_segments(value))?;
         let mut added = 0;
         for segment in segments {
             let words = count_words(trimmed(&segment, "text"));
@@ -324,16 +346,56 @@ Listener's instructions: {}
     }
 }
 
+/// [`write`] that keeps the finished steps of a `run` that fails. The same run
+/// (sources, instructions and model) goes on from them.
+pub(crate) fn write_resumable(
+    run: &str,
+    sources: &[Source],
+    instructions: &str,
+    ask: &Ask,
+    progress: &dyn Fn(&str, f64) -> Result<(), String>,
+) -> Result<Value, String> {
+    let unfinished = || UNFINISHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let kept = {
+        let mut runs = unfinished();
+        runs.iter()
+            .position(|(key, _)| key == run)
+            .map(|index| runs.remove(index).1)
+    };
+    let finished = RefCell::new(kept.unwrap_or_default());
+    let result = write_with(&finished, sources, instructions, ask, progress);
+    let finished = finished.into_inner();
+    if result.is_err() && !finished.is_empty() {
+        let mut runs = unfinished();
+        runs.push((run.to_string(), finished));
+        if runs.len() > MAX_UNFINISHED {
+            runs.remove(0);
+        }
+    }
+    result
+}
+
 /// Writes the artifact body for a podcast. `progress` receives a label and the
 /// share of the script that is done, and stops the work by returning an error.
-pub(crate) fn write(
+#[cfg(test)]
+fn write(
+    sources: &[Source],
+    instructions: &str,
+    ask: &Ask,
+    progress: &dyn Fn(&str, f64) -> Result<(), String>,
+) -> Result<Value, String> {
+    write_with(&Finished::default(), sources, instructions, ask, progress)
+}
+
+fn write_with(
+    finished: &Finished,
     sources: &[Source],
     instructions: &str,
     ask: &Ask,
     progress: &dyn Fn(&str, f64) -> Result<(), String>,
 ) -> Result<Value, String> {
     progress("Planning the episode", 0.0)?;
-    let outline = outline(sources, instructions, ask)?;
+    let outline = outline(sources, instructions, ask, finished)?;
     let target = words_for(outline.minutes);
     let planned = outline.chapters.clone();
     let mut writer = Writer {
@@ -341,6 +403,7 @@ pub(crate) fn write(
         instructions,
         outline,
         ask,
+        finished,
         segments: Vec::new(),
         source_ids: Vec::new(),
         words: 0,
@@ -411,8 +474,8 @@ pub(crate) fn write(
     }))
 }
 
-/// Repeats a model call when the provider is busy: an episode takes many calls,
-/// and one hiccup should not discard the chapters already written.
+/// Repeats a model call that got no usable answer: an episode takes many calls.
+/// Limits and provider faults are waited for by the request itself.
 pub(crate) fn with_retries(
     mut call: impl FnMut() -> Result<String, String>,
     wait: impl Fn(u64) -> Result<(), String>,
@@ -420,9 +483,11 @@ pub(crate) fn with_retries(
     for seconds in [5, 20, 60] {
         match call() {
             Err(error)
-                if ["RATE_LIMITED", "TIMEOUT", "CONNECTION", "(500)", "(502)", "(503)", "no text"]
+                if ["RATE_LIMITED", "TIMEOUT", "no text"]
                     .iter()
-                    .any(|kind| error.contains(kind)) =>
+                    .any(|kind| error.contains(kind))
+                    && !knowledge::provider_limits::is_final(&error)
+                    && !error.contains("(504)") =>
             {
                 wait(seconds)?
             }
@@ -435,7 +500,7 @@ pub(crate) fn with_retries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
 
     fn source(words: usize) -> Source {
         Source {
@@ -579,6 +644,60 @@ mod tests {
         );
         assert!(refused.is_err());
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_limit_that_was_already_waited_for_is_not_tried_again() {
+        for error in [
+            "RATE_LIMITED: Google's daily limit is used up (429).",
+            "RATE_LIMITED: Google's request limit is still in force (429).",
+            "TIMEOUT: Provider timed out (504)",
+        ] {
+            let calls = Cell::new(0);
+            let answer = with_retries(
+                || {
+                    calls.set(calls.get() + 1);
+                    Err(error.into())
+                },
+                |_| Ok(()),
+            );
+            assert_eq!((answer.unwrap_err().as_str(), calls.get()), (error, 1));
+        }
+    }
+
+    #[test]
+    fn retry_continues_from_the_finished_steps() {
+        let prompts = RefCell::new(Vec::new());
+        let failing = Cell::new(true);
+        let ask = |_: String, user: String| {
+            if failing.get() && prompts.borrow().len() == 3 {
+                return Err("RATE_LIMITED: Google's daily limit is used up (429).".to_string());
+            }
+            prompts.borrow_mut().push(user.clone());
+            Ok(if user.starts_with("Plan") { plan(6, json!(null)) } else { dialogue(500) })
+        };
+        let run = |key: &str| write_resumable(key, &[source(500)], "", &ask, &|_, _| Ok(()));
+        assert!(run("retry-test").is_err());
+        assert_eq!(prompts.borrow().len(), 3);
+
+        failing.set(false);
+        run("retry-test").unwrap();
+        let asked = prompts.borrow().clone();
+        assert_eq!(asked.iter().collect::<HashSet<_>>().len(), asked.len(), "a finished step was asked again");
+
+        // A finished episode is forgotten: writing it again starts over.
+        prompts.borrow_mut().clear();
+        run("retry-test").unwrap();
+        assert!(prompts.borrow()[0].starts_with("Plan"));
+
+        // Other sources, instructions or model make another run.
+        prompts.borrow_mut().clear();
+        failing.set(true);
+        assert!(run("changed-a").is_err());
+        prompts.borrow_mut().clear();
+        failing.set(false);
+        run("changed-b").unwrap();
+        assert!(prompts.borrow()[0].starts_with("Plan"));
     }
 
     /// Writes a script with a real Google model, using the app's request code:

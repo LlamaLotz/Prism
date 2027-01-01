@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
+use super::provider_limits::{self, Call, Limiter, Reply, Report, WaitClock};
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum PrivacyMode {
@@ -525,10 +526,18 @@ pub async fn execute_model(app: tauri::AppHandle, request: ModelRequest) -> Resu
     .map_err(|e| e.to_string())?
 }
 pub(crate) async fn execute(app: &tauri::AppHandle, request: ModelRequest) -> Result<String, String> {
-    execute_inner(app, request, None).await
+    execute_inner(app, request, None, None).await
+}
+/// [`execute`] that says what it waits for, for callers with their own card.
+pub(crate) async fn execute_reporting(
+    app: &tauri::AppHandle,
+    request: ModelRequest,
+    report: &Report<'_>,
+) -> Result<String, String> {
+    execute_inner(app, request, None, Some(report)).await
 }
 pub(crate) async fn execute_stream<F: Fn(&str) + Send + Sync>(app: &tauri::AppHandle, request: ModelRequest, callback: F) -> Result<String, String> {
-    execute_inner(app, request, Some(&callback)).await
+    execute_inner(app, request, Some(&callback), None).await
 }
 fn emit_phase(
     app: &tauri::AppHandle,
@@ -553,7 +562,7 @@ fn emit_phase(
     );
 }
 
-fn reqwest_error(error: &reqwest::Error) -> String {
+pub(super) fn reqwest_error(error: &reqwest::Error) -> String {
     if error.is_timeout() {
         "TIMEOUT: The AI request timed out".into()
     } else if error.is_connect() {
@@ -1268,7 +1277,129 @@ pub(crate) async fn google_text(
     });
     let payload = google_native_payload(&messages, &[], 0.7, max_output_tokens);
     let endpoints = google_native_endpoints("", model, false, false);
-    google_native_exchange(&reqwest::Client::new(), &endpoints, key, &payload, None).await
+    let clock = WaitClock::default();
+    let report = |message: Option<&str>| println!("{}", message.unwrap_or("continuing"));
+    let gate = provider_limits::gate_key("google", key, model);
+    let mut call = Call::new(Limiter::global(), gate, "Google", false, &clock, &report);
+    google_native_exchange(&reqwest::Client::new(), &endpoints, key, &payload, None, &mut call).await
+}
+
+/// The key never appears in an error, whole or as it stands in a URL.
+fn redact(error: String, key: &str) -> String {
+    if key.len() < 6 {
+        return error;
+    }
+    error
+        .replace(key, "***")
+        .replace(urlencoding::encode(key).as_ref(), "***")
+}
+
+/// The address each key was last answered by, as hashes and origins only.
+static GOOGLE_ADDRESSES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn google_addresses() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
+    GOOGLE_ADDRESSES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn url_origin(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_default()
+}
+
+/// Whether a refusal says that the key or model belongs to another address.
+/// A limit or a fault of the provider never does.
+fn belongs_elsewhere(status: u16, body: &str) -> bool {
+    let lower = body.to_lowercase();
+    match status {
+        401 | 403 | 404 => true,
+        400 => ["not supported", "unsupported location", "unsupported user location"]
+            .iter()
+            .any(|needle| lower.contains(needle)),
+        _ => false,
+    }
+}
+
+/// Reads a Gemini event stream. `shown` is set once answer text has gone out.
+async fn read_google_stream(
+    mut response: reqwest::Response,
+    callback: Option<&(dyn Fn(&str) + Send + Sync)>,
+    shown: &mut bool,
+) -> Result<String, String> {
+    let mut buffer = Vec::new();
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    let mut saw_data = false;
+    let mut complete = false;
+    loop {
+        super::jobs::checkpoint()?;
+        let chunk = tokio::select! {
+            result = response.chunk() => result.map_err(|_| "CONNECTION_LOST: Provider stream interrupted; retry manually")?,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
+        };
+        let Some(chunk) = chunk else { break };
+        buffer.extend_from_slice(&chunk);
+        if buffer.len() > 8 * 1024 * 1024 || text.len() > 8 * 1024 * 1024 {
+            return Err("Provider response exceeds 8 MB".into());
+        }
+        while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+            let line = String::from_utf8(buffer.drain(..=end).collect())
+                .map_err(|_| "Invalid provider text")?;
+            let Some(data) = line.trim().strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() {
+                continue;
+            }
+            if data == "[DONE]" {
+                complete = true;
+                continue;
+            }
+            let item: serde_json::Value =
+                serde_json::from_str(data).map_err(|_| "Invalid provider stream")?;
+            if let Some(error) = item.get("error") {
+                let detail = error
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Provider reported an error while streaming");
+                return Err(format!("PROVIDER_ERROR: {detail}"));
+            }
+            saw_data = true;
+            let (chunk_text, chunk_calls) = parse_gemini_body(&item);
+            if !chunk_text.is_empty() {
+                text.push_str(&chunk_text);
+                if let Some(callback) = callback {
+                    *shown = true;
+                    callback(&text);
+                }
+            }
+            calls.extend(chunk_calls);
+            if item
+                .pointer("/candidates/0/finishReason")
+                .and_then(|v| v.as_str())
+                .is_some()
+            {
+                complete = true;
+            }
+        }
+    }
+    let rendered = render_tool_calls(&text, &calls);
+    if !saw_data || (!complete && calls.is_empty() && text.trim().is_empty()) {
+        return Err("CONNECTION_LOST: Provider stream ended before a complete response; retry manually".into());
+    }
+    if rendered.trim().is_empty() {
+        return Err("Provider returned no text".into());
+    }
+    if rendered != text {
+        if let Some(callback) = callback {
+            callback(&rendered);
+        }
+    }
+    Ok(rendered)
 }
 
 async fn google_native_exchange(
@@ -1277,135 +1408,97 @@ async fn google_native_exchange(
     key: &str,
     payload: &serde_json::Value,
     callback: Option<&(dyn Fn(&str) + Send + Sync)>,
+    call: &mut Call<'_>,
 ) -> Result<String, String> {
-    let mut last_error = String::new();
-    for (index, endpoint) in endpoints.iter().enumerate() {
+    google_exchange(client, endpoints, key, payload, callback, call)
+        .await
+        .map_err(|error| redact(error, key))
+}
+
+async fn google_exchange(
+    client: &reqwest::Client,
+    endpoints: &[String],
+    key: &str,
+    payload: &serde_json::Value,
+    callback: Option<&(dyn Fn(&str) + Send + Sync)>,
+    call: &mut Call<'_>,
+) -> Result<String, String> {
+    let memory = super::blocks::hash(&format!(
+        "{}\0{key}",
+        endpoints.first().map(|url| url_origin(url)).unwrap_or_default()
+    ));
+    let mut order: Vec<&String> = endpoints.iter().collect();
+    if let Some(origin) = google_addresses().get(&memory) {
+        order.sort_by_key(|url| url_origin(url) != *origin);
+    }
+    let mut first_error: Option<String> = None;
+    let mut index = 0;
+    while let Some(&endpoint) = order.get(index) {
         let stream_requested = endpoint.contains("streamGenerateContent");
         let url = append_google_key(endpoint.clone(), key);
-        let mut request = client
-            .post(&url)
-            .header("content-type", "application/json");
-        request = if google_api_key_style(key) {
-            request.header("x-goog-api-key", key)
-        } else if key.is_empty() {
-            request
-        } else {
-            request.bearer_auth(key)
+        let build = || {
+            let request = client.post(&url).header("content-type", "application/json");
+            let request = if google_api_key_style(key) {
+                request.header("x-goog-api-key", key)
+            } else if key.is_empty() {
+                request
+            } else {
+                request.bearer_auth(key)
+            };
+            request.json(payload)
         };
-        let request = request.json(payload);
-        let mut response = match polled(request.send()).await {
-            Ok(response) => response,
-            Err(error) => {
-                last_error = error;
-                if index + 1 < endpoints.len() {
+        let response = match call.send(build, |_| false).await {
+            Ok(Reply::Ok(response)) => response,
+            Ok(Reply::Failed { status, body, .. }) => {
+                let error = status_error(status, &body);
+                if let Some(first) = first_error.take() {
+                    // The first answer explains more, unless this address
+                    // has the key and is only busy.
+                    let busy = status.as_u16() == 429 || status.is_server_error();
+                    return Err(if busy { error } else { first });
+                }
+                if index + 1 < order.len() && belongs_elsewhere(status.as_u16(), &body) {
+                    first_error = Some(error);
+                    index += 1;
                     continue;
                 }
-                return Err(last_error);
+                return Err(error);
+            }
+            // A limit is this address saying that the key belongs to it.
+            Err(error) => {
+                return Err(match first_error {
+                    Some(first) if !error.starts_with("RATE_LIMITED:") && !error.to_lowercase().contains("cancel") && error != "Vault changed" => first,
+                    _ => error,
+                })
             }
         };
-        let status = response.status();
-        if !status.is_success() {
-            let detail = tokio::time::timeout(Duration::from_secs(10), response.text())
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
-            let lower = detail.to_lowercase();
-            let retryable = index + 1 < endpoints.len()
-                && (matches!(status.as_u16(), 403 | 404)
-                    || ["not found", "not supported", "unsupported", "routing", "permission", "location"]
-                        .iter()
-                        .any(|needle| lower.contains(needle)));
-            last_error = status_error(status, &detail);
-            if retryable {
-                continue;
+        google_addresses().insert(memory.clone(), url_origin(endpoint));
+        let read = if stream_requested {
+            let mut shown = false;
+            match read_google_stream(response, callback, &mut shown).await {
+                Err(error) if !shown => Err(error),
+                other => return other,
             }
-            return Err(last_error);
-        }
-        if stream_requested {
-            let mut buffer = Vec::new();
-            let mut text = String::new();
-            let mut calls = Vec::new();
-            let mut saw_data = false;
-            let mut complete = false;
-            loop {
-                super::jobs::checkpoint()?;
-                let chunk = tokio::select! {
-                    result = response.chunk() => result.map_err(|_| "CONNECTION_LOST: Provider stream interrupted; retry manually")?,
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
-                };
-                let Some(chunk) = chunk else { break };
-                buffer.extend_from_slice(&chunk);
-                if buffer.len() > 8 * 1024 * 1024 || text.len() > 8 * 1024 * 1024 {
-                    return Err("Provider response exceeds 8 MB".into());
+        } else {
+            polled(response.json::<serde_json::Value>()).await.and_then(|body| {
+                let (text, calls) = parse_gemini_body(&body);
+                let rendered = render_tool_calls(&text, &calls);
+                if rendered.trim().is_empty() {
+                    return Err("Provider returned no text".into());
                 }
-                while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
-                    let line = String::from_utf8(buffer.drain(..=end).collect())
-                        .map_err(|_| "Invalid provider text")?;
-                    let Some(data) = line.trim().strip_prefix("data:") else {
-                        continue;
-                    };
-                    let data = data.trim();
-                    if data.is_empty() {
-                        continue;
-                    }
-                    if data == "[DONE]" {
-                        complete = true;
-                        continue;
-                    }
-                    let item: serde_json::Value =
-                        serde_json::from_str(data).map_err(|_| "Invalid provider stream")?;
-                    if let Some(error) = item.get("error") {
-                        let detail = error
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Provider reported an error while streaming");
-                        return Err(format!("PROVIDER_ERROR: {detail}"));
-                    }
-                    saw_data = true;
-                    let (chunk_text, chunk_calls) = parse_gemini_body(&item);
-                    if !chunk_text.is_empty() {
-                        text.push_str(&chunk_text);
-                        if let Some(callback) = callback {
-                            callback(&text);
-                        }
-                    }
-                    calls.extend(chunk_calls);
-                    if item
-                        .pointer("/candidates/0/finishReason")
-                        .and_then(|v| v.as_str())
-                        .is_some()
-                    {
-                        complete = true;
-                    }
-                }
-            }
-            let rendered = render_tool_calls(&text, &calls);
-            if !saw_data || (!complete && calls.is_empty() && text.trim().is_empty()) {
-                return Err("CONNECTION_LOST: Provider stream ended before a complete response; retry manually".into());
-            }
-            if rendered.trim().is_empty() {
-                return Err("Provider returned no text".into());
-            }
-            if rendered != text {
                 if let Some(callback) = callback {
                     callback(&rendered);
                 }
-            }
-            return Ok(rendered);
+                Ok(rendered)
+            })
+        };
+        match read {
+            // Lost before any answer text: ask this address again.
+            Err(error) if error.starts_with("CONNECTION_LOST:") && call.retry_fault(None).await? => continue,
+            other => return other,
         }
-        let body: serde_json::Value = polled(response.json()).await?;
-        let (text, calls) = parse_gemini_body(&body);
-        let rendered = render_tool_calls(&text, &calls);
-        if rendered.trim().is_empty() {
-            return Err("Provider returned no text".into());
-        }
-        if let Some(callback) = callback {
-            callback(&rendered);
-        }
-        return Ok(rendered);
     }
-    Err(last_error)
+    Err(first_error.unwrap_or_else(|| "Configure an AI provider first".into()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1617,6 +1710,87 @@ async fn wait_while_polling_checkpoint(total: Duration) -> Result<(), String> {
     }
 }
 
+/// Reads an Anthropic or OpenAI-compatible event stream. `shown` is set once
+/// answer text has gone out.
+async fn read_chat_stream(
+    mut response: reqwest::Response,
+    is_anthropic: bool,
+    phase: &impl Fn(&str),
+    callback: &(dyn Fn(&str) + Send + Sync),
+    shown: &mut bool,
+) -> Result<String, String> {
+    let mut buffer = Vec::new();
+    let mut text = String::new();
+    let mut complete = false;
+    let mut first_chunk = true;
+    let mut tool_accums: Vec<StreamToolCall> = Vec::new();
+    loop {
+        super::jobs::checkpoint()?;
+        let chunk = tokio::select! {
+            result = response.chunk() => result.map_err(|_| "CONNECTION_LOST: Provider stream interrupted; retry manually")?,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
+        };
+        let Some(chunk) = chunk else { break };
+        if first_chunk {
+            phase("Reading response");
+            first_chunk = false;
+        }
+        buffer.extend_from_slice(&chunk);
+        if buffer.len() > 8 * 1024 * 1024 || text.len() > 8 * 1024 * 1024 {
+            return Err("Provider response exceeds 8 MB".into());
+        }
+        while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+            let line = String::from_utf8(buffer.drain(..=end).collect())
+                .map_err(|_| "Invalid provider text")?;
+            let Some(data) = line.trim().strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                complete = true;
+                continue;
+            }
+            let item: serde_json::Value =
+                serde_json::from_str(data).map_err(|_| "Invalid provider stream")?;
+            if let Some(error) = item.get("error") {
+                let detail = error
+                    .get("message")
+                    .and_then(|message| message.as_str())
+                    .unwrap_or("Provider reported an error while streaming");
+                return Err(format!("PROVIDER_ERROR: {detail}"));
+            }
+            let delta = if is_anthropic {
+                accumulate_anthropic_stream_tool_calls(&mut tool_accums, &item);
+                if item["type"] == "message_stop" {
+                    complete = true;
+                }
+                item["delta"]["text"].as_str()
+            } else {
+                let delta = &item["choices"][0]["delta"];
+                accumulate_openai_stream_tool_calls(&mut tool_accums, delta);
+                if !item["choices"][0]["finish_reason"].is_null() {
+                    complete = true;
+                }
+                delta["content"].as_str()
+            };
+            if let Some(delta) = delta {
+                text.push_str(delta);
+                *shown |= !text.is_empty();
+                callback(&text);
+            }
+        }
+    }
+    let calls = finalize_stream_tool_calls(&tool_accums);
+    if !complete || (text.trim().is_empty() && calls.is_empty()) {
+        return Err("CONNECTION_LOST: Provider stream ended before a complete response; retry manually".into());
+    }
+    let rendered = render_tool_calls(&text, &calls);
+    if rendered != text {
+        callback(&rendered);
+    }
+    Ok(rendered)
+}
+
 fn apply_model_auth(
     request: reqwest::RequestBuilder,
     is_anthropic: bool,
@@ -1642,7 +1816,7 @@ fn apply_model_auth(
     }
 }
 
-async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: Option<&(dyn Fn(&str) + Send + Sync)>) -> Result<String, String> {
+async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: Option<&(dyn Fn(&str) + Send + Sync)>, on_wait: Option<&Report<'_>>) -> Result<String, String> {
     if !["CHAT", "SUMMARIZE", "TAG", "FORMAT", "CLASSIFY", "LINK_SUGGEST", "AI_SCAN", "RESEARCH"].contains(&request.task.as_str()) {
         return Err("Model capability is not available for this task".into());
     }
@@ -1828,6 +2002,26 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
             label,
         )
     };
+    // Chat and one-off requests wait briefly, jobs for longer.
+    let interactive = match super::jobs::active_kind() {
+        Some(kind) => matches!(kind.as_str(), "MODEL" | "STUDY_CHAT"),
+        None => task != "RESEARCH",
+    };
+    let report = |message: Option<&str>| match on_wait {
+        Some(report) => report(message),
+        None => phase(message.unwrap_or("Waiting for model")),
+    };
+    let clock = WaitClock::default();
+    let address = if is_google { google_native_base(&model.base_url) } else { base.clone() };
+    let mut provider_call = Call::new(
+        Limiter::global(),
+        provider_limits::gate_key(&address, &key, &model_name),
+        provider_limits::display_name(&model.provider),
+        interactive,
+        &clock,
+        &report,
+    );
+    let secret = key.clone();
     let exchange = async {
         phase("Contacting provider");
         if let (true, Some(payload)) = (google_native, google_payload.as_ref()) {
@@ -1838,7 +2032,7 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
                 google_key_is_aq,
             );
             phase("Waiting for model");
-            match google_native_exchange(client, &endpoints, &key, payload, callback).await {
+            match google_native_exchange(client, &endpoints, &key, payload, callback, &mut provider_call).await {
                 Ok(value) => return Ok(value),
                 Err(error) => {
                     // Gemma/some Vertex routes reject function declarations; fall
@@ -1851,7 +2045,7 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
                             || lower.contains("unknown field"));
                     if tools_rejected {
                         let plain = google_native_payload(&messages, &[], model.temperature, max_output_tokens);
-                        return google_native_exchange(client, &endpoints, &key, &plain, callback)
+                        return google_native_exchange(client, &endpoints, &key, &plain, callback, &mut provider_call)
                             .await;
                     }
                     return Err(error);
@@ -1865,21 +2059,27 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
         let mut retried_openai_auth = false;
         loop {
             let payload = build_openai_payload(&active_model, with_tools);
-            let request = apply_provider_attribution_headers(
-                apply_model_auth(client.post(&url), is_anthropic, &model.provider, &key),
-                &model.provider,
-                &url,
-            )
-            .json(&payload);
-            let mut response = polled(request.send()).await?;
-            let status = response.status();
+            let build = || {
+                apply_provider_attribution_headers(
+                    apply_model_auth(client.post(&url), is_anthropic, &model.provider, &key),
+                    &model.provider,
+                    &url,
+                )
+                .json(&payload)
+            };
+            // Answered by this path's own rules: the free routers, and plan
+            // limits of a ChatGPT sign-in.
+            let free_router = (is_openrouter && is_openrouter_free_model(&active_model))
+                || (is_kilo && is_kilo_free_model(&active_model));
+            let leave = |status: u16| {
+                (free_router && status == 429) || (is_openai_oauth && is_openai_plan_limit_status(status))
+            };
+            let reply = provider_call.send(build, leave).await?;
+            let (status, mut response, detail, retry_after) = match reply {
+                Reply::Ok(response) => (response.status(), Some(response), String::new(), None),
+                Reply::Failed { status, body, retry_after } => (status, None, body, retry_after),
+            };
             if !status.is_success() {
-                let retry_after = parse_retry_after_secs(response.headers());
-                let detail = tokio::time::timeout(Duration::from_secs(10), response.text())
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default();
                 if is_openai_oauth
                     && status == reqwest::StatusCode::UNAUTHORIZED
                     && !retried_openai_auth
@@ -1952,114 +2152,64 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
                 }
                 return Err(status_error(status, &detail));
             }
+            let Some(response) = response.take() else {
+                return Err(status_error(status, &detail));
+            };
             phase("Waiting for model");
-            if let Some(callback) = callback {
-                let is_event_stream = response
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .contains("text/event-stream");
-                if is_event_stream {
-                    let mut buffer = Vec::new();
-                    let mut text = String::new();
-                    let mut complete = false;
-                    let mut first_chunk = true;
-                    let mut tool_accums: Vec<StreamToolCall> = Vec::new();
-                    loop {
-                        super::jobs::checkpoint()?;
-                        let chunk = tokio::select! {
-                            result = response.chunk() => result.map_err(|_| "CONNECTION_LOST: Provider stream interrupted; retry manually")?,
-                            _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
-                        };
-                        let Some(chunk) = chunk else { break };
-                        if first_chunk {
-                            phase("Reading response");
-                            first_chunk = false;
-                        }
-                        buffer.extend_from_slice(&chunk);
-                        if buffer.len() > 8 * 1024 * 1024 || text.len() > 8 * 1024 * 1024 {
-                            return Err("Provider response exceeds 8 MB".into());
-                        }
-                        while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
-                            let line = String::from_utf8(buffer.drain(..=end).collect())
-                                .map_err(|_| "Invalid provider text")?;
-                            if let Some(data) = line.trim().strip_prefix("data:") {
-                                let data = data.trim();
-                                if data == "[DONE]" {
-                                    complete = true;
-                                    continue;
-                                }
-                                let item: serde_json::Value = serde_json::from_str(data)
-                                    .map_err(|_| "Invalid provider stream")?;
-                                if let Some(error) = item.get("error") {
-                                    let detail = error
-                                        .get("message")
-                                        .and_then(|message| message.as_str())
-                                        .unwrap_or("Provider reported an error while streaming");
-                                    return Err(format!("PROVIDER_ERROR: {detail}"));
-                                }
-                                if is_anthropic {
-                                    accumulate_anthropic_stream_tool_calls(&mut tool_accums, &item);
-                                    if item["type"] == "message_stop" {
-                                        complete = true;
-                                    }
-                                    if let Some(delta) = item["delta"]["text"].as_str() {
-                                        text.push_str(delta);
-                                        callback(&text);
-                                    }
-                                } else {
-                                    let delta = &item["choices"][0]["delta"];
-                                    accumulate_openai_stream_tool_calls(&mut tool_accums, delta);
-                                    if !item["choices"][0]["finish_reason"].is_null() {
-                                        complete = true;
-                                    }
-                                    if let Some(delta) = delta["content"].as_str() {
-                                        text.push_str(delta);
-                                        callback(&text);
-                                    }
-                                }
-                            }
-                        }
+            let is_event_stream = response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .contains("text/event-stream");
+            let read = match callback {
+                Some(callback) if is_event_stream => {
+                    let mut shown = false;
+                    match read_chat_stream(response, is_anthropic, &phase, callback, &mut shown).await {
+                        Err(error) if !shown => Err(error),
+                        other => return other,
                     }
-                    let calls = finalize_stream_tool_calls(&tool_accums);
-                    if !complete || (text.trim().is_empty() && calls.is_empty()) {
-                        return Err("CONNECTION_LOST: Provider stream ended before a complete response; retry manually".into());
-                    }
-                    let rendered = render_tool_calls(&text, &calls);
-                    if rendered != text {
-                        callback(&rendered);
-                    }
-                    return Ok(rendered);
                 }
+                _ => {
+                    phase("Reading response");
+                    polled(response.json::<serde_json::Value>()).await.and_then(|body| {
+                        let calls = parse_native_tool_calls(&body);
+                        let rendered = render_tool_calls(
+                            &extract_response_text(&body).unwrap_or_default(),
+                            &calls,
+                        );
+                        if rendered.trim().is_empty() {
+                            return Err("Provider returned no text".into());
+                        }
+                        if let Some(callback) = callback {
+                            callback(&rendered);
+                        }
+                        Ok(rendered)
+                    })
+                }
+            };
+            match read {
+                // Lost before any answer text: ask again.
+                Err(error)
+                    if error.starts_with("CONNECTION_LOST:")
+                        && provider_call.retry_fault(None).await? => continue,
+                other => return other,
             }
-            phase("Reading response");
-            let body: serde_json::Value = polled(response.json()).await?;
-            let calls = parse_native_tool_calls(&body);
-            let rendered = render_tool_calls(
-                &extract_response_text(&body).unwrap_or_default(),
-                &calls,
-            );
-            if rendered.trim().is_empty() {
-                return Err("Provider returned no text".into());
-            }
-            if let Some(callback) = callback {
-                callback(&rendered);
-            }
-            return Ok(rendered);
         }
     };
+    // The deadline does not count the waiting for a provider's limit.
     let operation = async {
-        match timeout {
-            Some(limit) => match tokio::time::timeout(limit, exchange).await {
-                Ok(result) => result,
-                Err(_) => Err(format!(
+        let result = match timeout {
+            Some(limit) => match provider_limits::within(limit, &clock, exchange).await {
+                Some(result) => result,
+                None => Err(format!(
                     "TIMEOUT: The AI request timed out after {} seconds",
                     limit.as_secs()
                 )),
             },
             None => exchange.await,
-        }
+        };
+        result.map_err(|error| redact(error, &secret))
     };
     match &cancel {
         Some(cancel) => tokio::select! {
@@ -2069,6 +2219,16 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
         },
         None => operation.await,
     }
+}
+
+/// Which model the study tools ask, to tell one run from another.
+pub(crate) fn model_identity(app: &tauri::AppHandle) -> String {
+    let Some(cfg) = crate::config::load_runtime_config(app) else {
+        return String::new();
+    };
+    resolve_model_config(None, "CHAT", &cfg.models, &cfg.omni_route)
+        .map(|model| format!("{}\0{}\0{}\0{}", model.provider, model.base_url, model.model, model.temperature))
+        .unwrap_or_default()
 }
 
 /// Resolve a conversation's saved profile ID separately from the provider
@@ -2101,6 +2261,78 @@ fn resolve_model_config<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn google_ask(endpoints: &[String], key: &str) -> Result<String, String> {
+        let payload = serde_json::json!({"contents":[]});
+        let clock = WaitClock::default();
+        let report = |_: Option<&str>| {};
+        let gate = provider_limits::gate_key(&endpoints[0], key, "m");
+        let limiter = Limiter::quick();
+        let mut call = Call::new(&limiter, gate, "Google", true, &clock, &report);
+        tauri::async_runtime::block_on(google_native_exchange(
+            &reqwest::Client::new(), endpoints, key, &payload, None, &mut call,
+        ))
+    }
+
+    const GOOGLE_429: &str = r#"{"error":{"code":429,"message":"You exceeded your current quota. Please retry in 0.3s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaMetric":"generativelanguage.googleapis.com/generate_content_free_tier_requests","quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier","quotaDimensions":{"model":"gemini-3.5-flash-lite","location":"global"},"quotaValue":"15"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.3s"}]}}"#;
+    const GOOGLE_OK: &str = r#"{"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}]}"#;
+    const VERTEX_403: &str = r#"{"error":{"code":403,"message":"Agent Platform API has not been used in project 1 before or it is disabled.","status":"PERMISSION_DENIED"}}"#;
+
+    fn endpoint(fake: &crate::knowledge::fake_provider::Fake) -> String {
+        format!("{}/v1beta/models/m:generateContent", fake.url)
+    }
+
+    #[test]
+    fn a_google_limit_is_waited_out_and_never_sent_to_the_other_address() {
+        use crate::knowledge::fake_provider::{json, Fake};
+        let studio = Fake::new(vec![json(429, GOOGLE_429), json(200, GOOGLE_OK)]);
+        let vertex = Fake::new(vec![json(403, VERTEX_403)]);
+        let answer = google_ask(&[endpoint(&studio), endpoint(&vertex)], "AQ.limit-test");
+        assert_eq!(answer, Ok("hello".into()));
+        assert_eq!((studio.calls(), vertex.calls()), (2, 0));
+    }
+
+    #[test]
+    fn the_second_google_address_is_only_for_a_key_that_belongs_there() {
+        use crate::knowledge::fake_provider::{json, Answer, Fake};
+        // Server faults and lost connections stay with the first address.
+        for first in [json(500, "{}"), Answer::Drop] {
+            let studio = Fake::new(vec![first]);
+            let vertex = Fake::new(vec![json(200, GOOGLE_OK)]);
+            assert!(google_ask(&[endpoint(&studio), endpoint(&vertex)], "AQ.fault-test").is_err());
+            assert_eq!(vertex.calls(), 0);
+        }
+        // Both refuse: the first answer is the one that explains it.
+        let studio = Fake::new(vec![json(404, r#"{"error":{"message":"model m is not found"}}"#)]);
+        let vertex = Fake::new(vec![json(403, VERTEX_403)]);
+        let error = google_ask(&[endpoint(&studio), endpoint(&vertex)], "AQ.both-test").unwrap_err();
+        assert!(error.starts_with("MODEL_OR_ENDPOINT_MISSING:"), "{error}");
+        assert_eq!(vertex.calls(), 1);
+    }
+
+    #[test]
+    fn the_google_address_that_worked_is_asked_first_afterwards() {
+        use crate::knowledge::fake_provider::{json, Fake};
+        let studio = Fake::new(vec![json(403, VERTEX_403)]);
+        let vertex = Fake::new(vec![json(200, GOOGLE_OK)]);
+        let endpoints = [endpoint(&studio), endpoint(&vertex)];
+        for _ in 0..2 {
+            assert_eq!(google_ask(&endpoints, "AQ.memory-test"), Ok("hello".into()));
+        }
+        assert_eq!((studio.calls(), vertex.calls()), (1, 2));
+    }
+
+    #[test]
+    fn no_error_text_carries_the_key() {
+        use crate::knowledge::fake_provider::{json, Fake};
+        let key = "AQ.very-secret+key";
+        let echo = format!(r#"{{"error":{{"message":"bad request for ?key={} with {key}"}}}}"#, urlencoding::encode(key));
+        for status in [400, 401] {
+            let studio = Fake::new(vec![json(status, echo.clone())]);
+            let error = google_ask(&[endpoint(&studio)], key).unwrap_err();
+            assert!(!error.contains("very-secret"), "{error}");
+        }
+    }
 
     #[test]
     fn default_selection_uses_global_provider_while_saved_and_invalid_ids_stay_distinct() {

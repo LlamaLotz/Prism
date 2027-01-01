@@ -155,7 +155,9 @@ function friendlyError(error:unknown,elapsed=0):string{
  const kind=classifyRequestError(raw);
  const label=requestFailureLabel(kind,elapsed);
  if(kind==='failed')return raw?`${label} ${raw}`:label;
- if(kind==='model'||kind==='rate_limit'||kind==='provider'||kind==='auth'){
+ // A limit message says by itself what happens next.
+ if(kind==='rate_limit')return providerDetail(raw)||label;
+ if(kind==='model'||kind==='provider'||kind==='auth'){
   const detail=providerDetail(raw);
   return detail?`${label} ${detail}`:label;
  }
@@ -176,7 +178,10 @@ const checkpoints=new Map<string,AgentMessage[]>();
 const vaultContext=new Map<string,{activeNote:string|null;folder:string}>();
 const agentRuns = new Map<string, AbortController>();
 function begin(vault:string,id:string){const activity:RequestActivity={id:crypto.randomUUID(),sessionId:id,started:Date.now(),status:'running',events:[]};change(vault,s=>({...s,activity:{...s.activity,[id]:activity}}));return activity.id;}
-function event(vault:string,id:string,label:string){change(vault,s=>{const a=s.activity[id];if(!a||a.status!=='running'||a.events.at(-1)?.label===label)return s;return {...s,activity:{...s.activity,[id]:{...a,events:[...a.events,{label,at:Date.now()}]}}};});}
+/** The backend repeats these while it waits for a provider; each is one step. */
+const PROVIDER_WAIT=/^(Waiting for .+ limit|.+ is busy, retrying in \d+)/;
+const waitStep=(label:string)=>PROVIDER_WAIT.test(label)?label.replace(/[,]? (in )?\d+ (s|min|h)$/,''):null;
+function event(vault:string,id:string,label:string){change(vault,s=>{const a=s.activity[id];const last=a?.events.at(-1);if(!a||a.status!=='running'||last?.label===label)return s;const step=waitStep(label);const earlier=step!==null&&last&&waitStep(last.label)===step?a.events.slice(0,-1):a.events;return {...s,activity:{...s.activity,[id]:{...a,events:[...earlier,{label,at:earlier===a.events?Date.now():last!.at}]}}};});}
 function finish(vault:string,id:string){change(vault,s=>{const a=s.activity[id];if(!a)return s;const status=a.status==='cancelled'||a.status==='timeout'?a.status:s.errors[id]?'failed':'done';return {...s,activity:{...s.activity,[id]:{...a,ended:Date.now(),status}}};});}
 let phaseListener:Promise<()=>void>|undefined;
 function ensurePhases(){return phaseListener??=listen<{vaultPath:string;sessionId:string;requestId:string;phase:string}>('study-chat-phase',({payload:p})=>{if(state(p.vaultPath).activity[p.sessionId]?.id===p.requestId)event(p.vaultPath,p.sessionId,p.phase);}).catch(()=>()=>{});}

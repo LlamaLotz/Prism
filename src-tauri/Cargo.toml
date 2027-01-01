@@ -49,6 +49,8 @@ aho-corasick = "1.1"
 regex = "1.10"
 rusqlite = { version = "0.31", features = ["bundled", "backup"] }
 sha2 = "0.10"
+# Dates in provider rate-limit headers.
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 base64 = "0.22"
 memmap2 = "0.9"
 tempfile = "3.10"

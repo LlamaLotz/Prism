@@ -244,6 +244,15 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - Terminal event: `state: "ready"` at 100% on success, or `state: "error"` with the failure detail on download/verification failure.
 - TypeScript: `{ state: "downloading" | "ready" | "error"; downloadedBytes: number; totalBytes: number; fileIndex: number; totalFiles: number; message: string }`.
 
+### Provider limits (all model calls)
+
+- A short provider limit (per minute or second) is waited out and the request is sent again, for up to 2 minutes in chat and one-off requests and 10 minutes per step in study and research jobs. Temporary faults (500, 502, 503, 504, 529, a connection lost before any answer text) get up to 3 more tries. The wait does not count towards the configured request timeout, and the request can be cancelled while waiting.
+- While waiting, `study-chat-phase` carries a `phase` such as `"Waiting for Google's limit, 40 s"` or `"Google is busy, retrying in 4 s"`, repeated as the time runs down, then `"Waiting for model"`. The frontend shows a run of these as one step.
+- `study_generate` reports the same text in the `stage` of `study-task-progress`, then returns to the previous stage.
+- Errors, all prefixed `RATE_LIMITED:` — `"… daily limit is used up (429). …"` and `"… credit or billing limit is used up (…). …"` fail at once; `"… request limit is still in force (429). … try again in N."` follows an unsuccessful wait. The free routers of OpenRouter and Kilo keep their own messages.
+- A `knowledge_jobs` row that gives its slot back during a wait reads `queued` until it takes the slot again.
+- A `podcast` script that fails keeps its finished steps in memory: `study_generate` with the same collection, instructions, sources and model goes on from them. Closing Prism forgets them.
+
 ### study-task-progress
 
 - Emitted by: `study_generate`, `study_generate_podcast_audio`, and other study artifact jobs.
