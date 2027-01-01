@@ -37,7 +37,7 @@ async function auditSettings(page: Page, theme: string, mode: AuditMode) {
       const content = el.querySelector<HTMLElement>('.max-w-3xl');
       const contentRect = content?.getBoundingClientRect();
       const save = Array.from(el.querySelectorAll<HTMLButtonElement>('button'))
-        .find((button) => /Save Changes|Saving|Saved/.test(button.textContent ?? ''));
+        .find((button) => /^\s*(Save$|Saving|Saved)/.test(button.textContent ?? ''));
       const saveRect = save?.getBoundingClientRect();
       const unnamed = Array.from(el.querySelectorAll<HTMLElement>('button, input, select, textarea, a[href], summary'))
         .filter((node) => node.getClientRects().length > 0)

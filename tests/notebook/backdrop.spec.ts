@@ -203,7 +203,7 @@ for (const theme of ['gloss', 'industrial']) test(`settings offer both backdrops
     .toHaveAttribute(theme === 'gloss' ? 'aria-checked' : 'aria-pressed', 'true');
   await graph.filter({ hasText: 'Match app' }).click();
 
-  await overlay.getByRole('button', { name: 'Save Changes', exact: true }).click();
+  await overlay.getByRole('button', { name: 'Save', exact: true }).click();
   await expect.poll(() => page.evaluate(() => {
     const call = (window as any).fixtureCalls.filter((c: any) => c.command === 'save_runtime_config').at(-1);
     const a = call?.args.config.appearance;
@@ -219,4 +219,42 @@ for (const theme of ['gloss', 'industrial']) test(`settings offer both backdrops
       expect(await tab.evaluate(el => el.scrollWidth <= el.clientWidth + 1), `${width}px label fits`).toBe(true);
     }
   }
+});
+
+test('Industrial draws no particles while nothing of them shows', async ({ page }) => {
+  await open(page, 'bg=stars&theme=industrial');
+  await painted(page);
+  await page.mouse.move(600, 400);
+  await expectMoving(page);
+  await page.getByText('Field notes', { exact: true }).first().click();
+  await expect(page.getByText('No note selected')).toHaveCount(0);
+  await page.mouse.move(610, 410);
+  await expectStill(page);
+});
+
+for (const theme of ['industrial', 'gloss']) {
+  test(`${theme}: nothing is drawn behind Settings, and drawing resumes after it`, async ({ page }) => {
+    await open(page, `bg=stars&theme=${theme}`);
+    await painted(page);
+    await page.mouse.move(600, 400);
+    await expectMoving(page);
+    await page.getByRole('button', { name: 'Open Settings' }).click();
+    const overlay = page.locator('.settings-page-overlay');
+    await expect(overlay).toBeVisible();
+    await expect(overlay).toHaveCSS('background-color', /^rgb\(/);
+    await page.mouse.move(610, 410);
+    await expectStill(page);
+    await page.keyboard.press('Escape');
+    await expect(overlay).toHaveCount(0);
+    await page.mouse.move(600, 400);
+    await expectMoving(page);
+  });
+}
+
+test('the app goes on without a backdrop whose code cannot be loaded', async ({ page }) => {
+  await page.route(/AppBackdrop/, (route) => route.abort());
+  await open(page, 'bg=stars');
+  await expect(page.locator('.app-backdrop')).toHaveCount(0);
+  await page.getByText('Field notes', { exact: true }).first().click();
+  await expect(page.locator('.editor-toolbar')).toBeVisible();
 });

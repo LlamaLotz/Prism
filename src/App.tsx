@@ -117,10 +117,14 @@ import { UpdateBanner } from './components/UpdateBanner';
 import { PanelLeftOpen } from './components/icons';
 import { ToastCenter } from './components/ui/ToastCenter';
 import { toast } from './services/toast';
+import { coverAmbient } from './lib/ambient';
+import type { BackdropLook } from './components/backdrop/scenes';
 import { restoreTrashItem, saveBeforeDelete, type TrashItem } from './services/trash';
 import { relocationOutcome } from './services/relocationOutcome';
 
-const AppBackdrop = lazy(() => import('./components/backdrop/AppBackdrop'));
+// Decoration only: the app goes on without it when its code cannot be loaded.
+const AppBackdrop = lazy(() => import('./components/backdrop/AppBackdrop')
+  .catch(() => ({ default: (_: BackdropLook) => null })));
 
 const LOCAL_STORAGE_KEY = 'prism_app_settings';
 
@@ -1973,6 +1977,8 @@ export default function App() {
     settingsOpen: false,
   });
   shortcutHandlersRef.current.settingsOpen = isSettingsOpen;
+  // Settings is opaque: nothing behind it needs drawing.
+  useEffect(() => (isSettingsOpen ? coverAmbient() : undefined), [isSettingsOpen]);
   const menuHandlersRef = useRef({
     handleNewNote: null as (() => void) | null,
     handleNewFolder: null as (() => void) | null,

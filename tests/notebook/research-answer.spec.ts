@@ -229,7 +229,7 @@ test('research settings keep the Exa key out of the field and save the SearXNG a
   expect(await calls(page, 'research_set_search_key')).toEqual([{ command: 'research_set_search_key', args: { provider: 'exa', key: 'exa-test-key' } }]);
 
   await settings.getByLabel('SearXNG address (optional)').fill('https://search.example.org');
-  await page.locator('.settings-page-overlay').getByRole('button', { name: 'Save Changes' }).click();
+  await page.locator('.settings-page-overlay').getByRole('button', { name: 'Save', exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as any).fixtureCalls
     .some((call: any) => JSON.stringify(call.args ?? {}).includes('"researchSearxngUrl":"https://search.example.org"')))).toBe(true);
 });

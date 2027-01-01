@@ -306,7 +306,7 @@ test('Brain Graph note nodes and note links follow a coral user accent instead o
   const overlay = await openSettings(page, 'Appearance');
   const accentRow = rowByText(overlay, 'Accent color');
   await accentRow.locator('button[title="#F87171"]').click();
-  await overlay.getByRole('button', { name: 'Save Changes', exact: true }).click();
+  await overlay.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(overlay.getByRole('button', { name: 'Saved', exact: true })).toBeVisible({ timeout: 20000 });
   await overlay.getByRole('button', { name: 'Close settings', exact: true }).click();
   await expect(overlay).toHaveCount(0, { timeout: 10000 });
@@ -341,7 +341,7 @@ test('Brain Graph respects an explicitly customized Graph node color over the ap
   // Set accent coral first, then explicitly pick emerald for Graph node color.
   let overlay = await openSettings(page, 'Appearance');
   await rowByText(overlay, 'Accent color').locator('button[title="#F87171"]').click();
-  await overlay.getByRole('button', { name: 'Save Changes', exact: true }).click();
+  await overlay.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(overlay.getByRole('button', { name: 'Saved', exact: true })).toBeVisible({ timeout: 20000 });
   await overlay.getByRole('button', { name: 'Close settings', exact: true }).click();
   await expect(overlay).toHaveCount(0, { timeout: 10000 });
@@ -349,7 +349,7 @@ test('Brain Graph respects an explicitly customized Graph node color over the ap
 
   overlay = await openSettings(page, 'Graph');
   await rowByText(overlay, 'Graph node color').locator('button[title="#34D399"]').click();
-  await overlay.getByRole('button', { name: 'Apply & Close', exact: true }).click();
+  await overlay.getByRole('button', { name: 'Save and close', exact: true }).click();
   await expect(overlay).toHaveCount(0, { timeout: 10000 });
   await expect(brain).toHaveAttribute('data-node-color', '#34d399', { timeout: 10000 });
   expect(errors).toEqual([]);
@@ -386,7 +386,7 @@ test('3D Brain with Bioluminescence OFF keeps unsaturated cortical dust visible 
   await expect(bioSwitch).toHaveAttribute('aria-checked', 'true');
   await bioSwitch.click();
   await expect(bioSwitch).toHaveAttribute('aria-checked', 'false');
-  await overlay.getByRole('button', { name: 'Apply & Close', exact: true }).click();
+  await overlay.getByRole('button', { name: 'Save and close', exact: true }).click();
   await expect(overlay).toHaveCount(0, { timeout: 10000 });
   await expect(brain).toHaveAttribute('data-bioluminescence', 'false');
   // Geometry/materials are updated in place (same canvas element).
@@ -411,7 +411,7 @@ test('3D Brain with Bioluminescence OFF keeps unsaturated cortical dust visible 
   await expect(onSwitch).toHaveAttribute('aria-checked', 'false');
   await onSwitch.click();
   await expect(onSwitch).toHaveAttribute('aria-checked', 'true');
-  await overlay.getByRole('button', { name: 'Apply & Close', exact: true }).click();
+  await overlay.getByRole('button', { name: 'Save and close', exact: true }).click();
   await expect(overlay).toHaveCount(0, { timeout: 10000 });
   await expect(brain).toHaveAttribute('data-bioluminescence', 'true');
   expect(await page.evaluate(() => (window as any).__r4BrainCanvas === document.querySelector('[data-brain-graph] canvas'))).toBe(true);

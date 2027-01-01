@@ -1354,10 +1354,10 @@ html .prism-modal-title {
    and use a heavy scrim so underlying editor text does not bleed through. */
 .settings-page-overlay {
   isolation: isolate;
-  background: rgba(17, 19, 23, 0.96);
+  background: rgb(17, 19, 23);
 }
 .mode-light .settings-page-overlay {
-  background: rgba(246, 247, 249, 0.97);
+  background: rgb(246, 247, 249);
 }
 
 /* Native modal dialogs: top-layer scrim, focus containment via showModal(),

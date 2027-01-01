@@ -34,7 +34,7 @@ const openSettings = async (page: Page, section: string) => {
 };
 
 const saveSettings = async (overlay: ReturnType<Page['locator']>) => {
-  await overlay.getByRole('button', { name: 'Save Changes', exact: true }).click();
+  await overlay.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(overlay.getByRole('button', { name: 'Saved', exact: true })).toBeVisible({ timeout: 10000 });
 };
 

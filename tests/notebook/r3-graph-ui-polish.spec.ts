@@ -43,7 +43,7 @@ const openSettings = async (page: Page, section: string) => {
 };
 
 const saveSettings = async (overlay: ReturnType<Page['locator']>) => {
-  await overlay.getByRole('button', { name: 'Save Changes', exact: true }).click();
+  await overlay.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(overlay.getByRole('button', { name: 'Saved', exact: true })).toBeVisible({
     timeout: 10000,
   });
@@ -749,7 +749,7 @@ test('Settings -> Graph -> Bioluminescence persists and works in Regular 3D and 
   await expect(bioSwitch).toHaveAttribute('aria-checked', 'true');
   await bioSwitch.click();
   await expect(bioSwitch).toHaveAttribute('aria-checked', 'false');
-  await overlay.getByRole('button', { name: 'Apply & Close', exact: true }).click();
+  await overlay.getByRole('button', { name: 'Save and close', exact: true }).click();
   await expect(overlay).toHaveCount(0, { timeout: 10000 });
   await expect(regularCanvas).toHaveAttribute('data-bioluminescence', 'false');
   await expect(regularCanvas.locator('canvas').first()).toBeVisible();
@@ -760,7 +760,7 @@ test('Settings -> Graph -> Bioluminescence persists and works in Regular 3D and 
   overlay = await openGraphSettings(page);
   const styleRow = rowByText(overlay, '3D Graph Style');
   await styleRow.getByRole('button', { name: 'Brain', exact: true }).click();
-  await overlay.getByRole('button', { name: 'Apply & Close', exact: true }).click();
+  await overlay.getByRole('button', { name: 'Save and close', exact: true }).click();
   await expect(overlay).toHaveCount(0, { timeout: 10000 });
   const brainHost = page.locator('[data-brain-graph]');
   await expect(brainHost).toBeVisible({ timeout: 30000 });
@@ -777,7 +777,7 @@ test('Settings -> Graph -> Bioluminescence persists and works in Regular 3D and 
   await expect(brainBioSwitch).toHaveAttribute('aria-checked', 'false');
   await brainBioSwitch.click();
   await expect(brainBioSwitch).toHaveAttribute('aria-checked', 'true');
-  await overlay.getByRole('button', { name: 'Apply & Close', exact: true }).click();
+  await overlay.getByRole('button', { name: 'Save and close', exact: true }).click();
   await expect(overlay).toHaveCount(0, { timeout: 10000 });
   await expect(brainHost).toHaveAttribute('data-bioluminescence', 'true');
   await expect(brainHost.locator('canvas')).toBeVisible();
@@ -791,7 +791,7 @@ test('Settings -> Graph -> Bioluminescence persists and works in Regular 3D and 
   await rowByText(overlay, '3D Graph Style')
     .getByRole('button', { name: 'Regular', exact: true })
     .click();
-  await overlay.getByRole('button', { name: 'Apply & Close', exact: true }).click();
+  await overlay.getByRole('button', { name: 'Save and close', exact: true }).click();
   await expect(overlay).toHaveCount(0, { timeout: 10000 });
   await expect(regularCanvas).toBeVisible({ timeout: 30000 });
   await expect(regularCanvas).toHaveAttribute('data-bioluminescence', 'true');

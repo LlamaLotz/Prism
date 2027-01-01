@@ -52,6 +52,8 @@ let focused = true;
 let reducedQuery: MediaQueryList | null = null;
 let stats: AmbientStats | null = null;
 let totalFrames = 0;
+/** Full-window screens that hide every client just now. */
+let covers = 0;
 
 const smooth = (v: number) => v * v * (3 - 2 * v);
 
@@ -84,7 +86,7 @@ function drifts(entry: Entry): boolean {
 }
 
 function needsFrame(now: number): boolean {
-  if (document.hidden) return false;
+  if (document.hidden || covers) return false;
   const decorative = level > 0 || target(now) > 0;
   for (const entry of entries) {
     if (!visible(entry)) continue;
@@ -97,7 +99,7 @@ function needsFrame(now: number): boolean {
 function report(now: number) {
   if (!DEV || !stats) return;
   let drifting = false;
-  if (level > 0 && !document.hidden) {
+  if (level > 0 && !document.hidden && !covers) {
     for (const entry of entries) if (visible(entry) && drifts(entry)) drifting = true;
   }
   stats.frames = totalFrames;
@@ -122,7 +124,7 @@ function cancel() {
 
 function tick(now: number) {
   raf = 0;
-  if (document.hidden) { lastTick = null; return; }
+  if (document.hidden || covers) { lastTick = null; return; }
   const step = lastTick === null ? 1000 / 60 : Math.min(100, Math.max(0, now - lastTick));
   lastTick = now;
   const goal = target(now);
@@ -215,6 +217,20 @@ function drop(entry: Entry) {
     detach();
     report(performance.now());
   }
+}
+
+/** Stops all drawing behind an opaque screen until the returned function is called. */
+export function coverAmbient(): () => void {
+  covers += 1;
+  report(performance.now());
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    if (--covers) return;
+    for (const entry of entries) entry.pending = true;
+    schedule();
+  };
 }
 
 export function registerAmbient(client: AmbientClient): AmbientHandle {

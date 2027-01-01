@@ -73,7 +73,7 @@ test('appearance exposes and saves the gloss effects mode', async ({ page }) => 
   await expect(group).toBeVisible();
   await expect(group.getByRole('radio', { name: 'Balanced' })).toBeChecked();
   await group.getByRole('radio', { name: 'Off' }).click();
-  await overlay.getByRole('button', { name: 'Save Changes', exact: true }).click();
+  await overlay.getByRole('button', { name: 'Save', exact: true }).click();
   await page.evaluate(() => {
     const fixture = (window as any).settingsFixture;
     fixture.resolve(fixture.calls[0]);

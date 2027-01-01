@@ -55,7 +55,7 @@ const configureBrain = async (page: Page, display: 'living' | 'nodes') => {
   await brainRow.getByRole('button', { name: label, exact: true }).click();
   await expect(brainRow.getByRole('button', { name: label, exact: true })).toHaveAttribute('aria-pressed', 'true');
 
-  await overlay.getByRole('button', { name: 'Apply & Close', exact: true }).click();
+  await overlay.getByRole('button', { name: 'Save and close', exact: true }).click();
   await expect(overlay).toHaveCount(0, { timeout: 10000 });
 };
 
@@ -102,7 +102,7 @@ test.describe('Living 3D Brain particle graph', () => {
     // The floating ingestion-log pill can overlap the save bar, so trigger the
     // Save Changes button through its DOM click handler.
     await overlay
-      .getByRole('button', { name: 'Save Changes', exact: true })
+      .getByRole('button', { name: 'Save', exact: true })
       .evaluate((el) => (el as HTMLButtonElement).click());
     await expect(overlay.getByRole('button', { name: 'Saved', exact: true })).toBeVisible();
     const saved = await page.evaluate(() =>

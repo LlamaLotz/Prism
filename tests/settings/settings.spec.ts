@@ -121,7 +121,7 @@ test('non-gloss settings keep the native Prism controls', async ({ page }) => {
   }
 });
 
-for (const action of ['Save Changes', 'Apply & Close']) {
+for (const action of ['Save', 'Save and close']) {
   test(`${action} awaits completion and prevents duplicate saves and closing`, async ({ page }) => {
     await page.goto('/tests/settings/harness.html');
     const input = page.getByPlaceholder('/path/to/your/notes');
@@ -137,7 +137,7 @@ for (const action of ['Save Changes', 'Apply & Close']) {
       const f = (window as any).settingsFixture;
       f.resolve({ ...f.calls[0], vaultPath: '/canonical-vault' });
     });
-    if (action === 'Save Changes') {
+    if (action === 'Save') {
       await expect(input).toHaveValue('/canonical-vault');
       await expect(page.getByRole('button', { name: 'Saved', exact: true })).toBeVisible();
       await page.keyboard.press('Escape');
@@ -156,6 +156,7 @@ for (const action of ['Save Changes', 'Apply & Close']) {
     await page.keyboard.press('Escape');
     await expect(page.getByRole('heading', { name: 'Unsaved changes', exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Keep editing', exact: true }).click();
+    await expect(page.getByRole('alertdialog')).toHaveCount(0);
     await page.getByRole('button', { name: action, exact: true }).click();
     await page.evaluate(() => { const f = (window as any).settingsFixture; f.resolve(f.calls[1]); });
     await expect(page.getByRole('alert')).toHaveCount(0);
@@ -167,7 +168,7 @@ test('Apply from the unsaved guard waits; committed warnings keep settings open'
   const input = page.getByPlaceholder('/path/to/your/notes');
   await input.fill('/saved-vault');
   await page.keyboard.press('Escape');
-  await page.getByRole('button', { name: 'Apply changes & close', exact: true }).click();
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Save and close', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
   await page.evaluate(() => {
     const f = (window as any).settingsFixture;
@@ -179,4 +180,13 @@ test('Apply from the unsaved guard waits; committed warnings keep settings open'
   await page.keyboard.press('Escape');
   await expect(page.getByRole('heading', { name: 'Unsaved changes', exact: true })).toHaveCount(0);
   await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toHaveCount(0);
+});
+
+test('the restart hint is shown only with the setting it belongs to', async ({ page }) => {
+  await page.goto('/tests/settings/harness.html');
+  const hint = page.getByText('Embedding threads apply on next launch.');
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeVisible();
+  await expect(hint).toHaveCount(0);
+  await page.getByRole('button', { name: 'Linking & Search', exact: true }).click();
+  await expect(hint).toBeVisible();
 });
