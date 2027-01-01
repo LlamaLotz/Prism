@@ -5,6 +5,7 @@ import { listen } from '@tauri-apps/api/event';
 import { study, sharedStudy, useSharedStudy, STUDY_TOOLS, type Artifact, type ArtifactDetail, type Collection, type StudySource, type ToolKind } from '../../services/study';
 import { useDialog } from '../DialogProvider';
 import { SharedChat, type ChatModelPicker } from './SharedChat';
+import { forgetMaterial } from './materialSession';
 import { ArtifactView, STUDY_EXPORT_FORMATS, studyExportLabel } from './ArtifactView';
 import { normalizeNoteSourceId, normalizeSourceId, normalizeSourcePath } from '../../utils/sourcePaths';
 import { parentRelativePathOf } from '../../utils/vaultTree';
@@ -181,7 +182,9 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
  const deleteNotebook=(notebook:Collection)=>run(async()=>{
   if(tasks.some(t=>t.collectionId===notebook.id&&(t.status==='preparing'||t.status==='generating')))throw new Error('Wait for this notebook’s tools to finish or cancel them before deleting.');
   if(!await dialogs.confirm(`Delete “${notebook.title}” and its study materials? Source notes and chat history will be kept.`,{title:'Delete notebook',confirmLabel:'Delete notebook',danger:true}))return;
-  await study.request(vaultPath,'deleteCollection',{id:notebook.id,revision:notebook.revision});if(!alive.current)return;
+  await study.request(vaultPath,'deleteCollection',{id:notebook.id,revision:notebook.revision});
+  for(const material of [...allMaterials,...artifacts])if(material.collectionId===notebook.id)forgetMaterial(vaultPath,material.id);
+  if(!alive.current)return;
   serverCollectionsRef.current=serverCollectionsRef.current.filter(c=>c.id!==notebook.id);optimisticSourceIdsRef.current.delete(notebook.id);syncCollectionsView();
   setAllMaterials(rows=>rows.filter(a=>a.collectionId!==notebook.id));setViewers(rows=>Object.fromEntries(Object.entries(rows).filter(([,v])=>v.artifact.collectionId!==notebook.id)));setTasks(rows=>rows.filter(t=>t.collectionId!==notebook.id));setArtifactByNotebook(rows=>Object.fromEntries(Object.entries(rows).filter(([id])=>id!==notebook.id)));
   if(selected===notebook.id){setSelected('');setDetail(null);setSources([]);setArtifacts([]);}setLibrary(true);
@@ -856,6 +859,7 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
   const ok=await dialogs.confirm(`Delete “${artifact.title}”? This removes the saved material from this notebook.`,{title:'Delete material',confirmLabel:'Delete material',danger:true});
   if(!ok)return;
   await study.request<boolean>(vaultPath,'deleteArtifact',{id:artifact.id,collectionId:artifact.collectionId});
+  forgetMaterial(vaultPath,artifact.id);
   if(!alive.current)return;
   setAllMaterials(rows=>rows.filter(row=>row.id!==artifact.id));
   setArtifacts(rows=>rows.filter(row=>row.id!==artifact.id));

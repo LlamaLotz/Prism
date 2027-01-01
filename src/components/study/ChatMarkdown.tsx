@@ -1,5 +1,9 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react';
-import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef } from 'react';
+import ReactMarkdown, { type Components } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { Check, Copy } from '../icons';
+import { copyText } from '../../utils/clipboard';
+import { answerBlocks, isWebUrl } from '../research/researchModel';
 import { citedNow, lookUpId, resolveCitations } from '../../services/citationLookup';
 import { citationBrackets, citationLabel, citationTargets, hidePartialCitation, isCitationId, isUuid, splitCitation, UNAVAILABLE, type Cited } from '../../utils/citations';
 import { parseWikiLinkTarget } from '../../utils/markdownParser';
@@ -32,7 +36,7 @@ function CitationLink({ target, cited }: { target: string; cited?: Cited }) {
   const { targetTitle, blockId } = parseWikiLinkTarget(target);
   const byId = isCitationId(targetTitle);
   if (gone || cited?.state === 'missing' || (byId && !cited)) return <span className="study-citation-unavailable">{gone || cited ? UNAVAILABLE : 'source'}</span>;
-  if (cited?.state === 'found' && cited.url) return <a href={cited.url} target="_blank" rel="noreferrer">{cited.title}</a>;
+  if (cited?.state === 'found' && cited.url && safeHref(cited.url)) return <a href={cited.url} target="_blank" rel="noreferrer">{cited.title}</a>;
   const open = async () => {
     // A note may have moved or gone since the answer was shown.
     const now: Cited | undefined = byId ? await lookUpId(vault, target).catch(() => cited) : cited;
@@ -50,21 +54,84 @@ function CitationLink({ target, cited }: { target: string; cited?: Cited }) {
   return <a href="#" className="study-citation-link" onClick={(event) => { event.preventDefault(); void open(); }}>{citationLabel(target, cited)}</a>;
 }
 
-const components: Components = {
-  a: function ChatAnchor({ node: _node, href = '', children, ...props }) {
-    const vault = useContext(VaultContext);
-    if (!href.startsWith(PREFIX)) return <a href={href} {...props}>{children}</a>;
-    const parts = splitCitation(decodeURIComponent(href.slice(PREFIX.length)), (target) => citedNow(vault, target));
-    return <>{parts.map((part, index) => <span key={`${index}-${part.target}`}>{index > 0 && ', '}<CitationLink {...part} /></span>)}</>;
-  },
-};
-const plugins = [citationLinks];
-const transformUrl = (url: string) => (url.startsWith(PREFIX) ? url : defaultUrlTransform(url));
+/** Only web and mail addresses open from a chat; anything else stays text. */
+const safeHref = (href: string) => /^(https?:\/\/|mailto:)/i.test(href);
 
-/** A chat answer with its citations shown as links to the cited notes. */
-export function ChatMarkdown({ content, vaultPath, streaming = false }: { content: string; vaultPath: string; streaming?: boolean }) {
-  const visible = streaming ? hidePartialCitation(content) : content;
-  const targets = useMemo(() => citationBrackets(visible).flatMap(citationTargets), [visible]);
+const siteName = (url: string) => { try { return new URL(url).host; } catch { return url; } };
+
+/**
+ * A picture in a message is never fetched by itself: its address can be written
+ * by a web page or a note the model read, and can carry text out.
+ */
+function RemoteImage({ src, alt }: { src: string; alt: string }) {
+  const [allowed, setAllowed] = useState(false);
+  if (allowed) return <img src={src} alt={alt} loading="lazy" referrerPolicy="no-referrer" />;
+  return (
+    <button type="button" className="study-md-media" onClick={(event) => { event.preventDefault(); event.stopPropagation(); setAllowed(true); }}>
+      Load remote media: {alt ? `${alt} (${siteName(src)})` : siteName(src)}
+    </button>
+  );
+}
+
+/** Copies what it is given and says so for a moment. */
+export function CopyButton({ label, text, className }: { label: string; text: () => string | Promise<string>; className?: string }) {
+  const [done, setDone] = useState(false);
+  const timer = useRef(0);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const copy = async () => {
+    if (!await copyText(await text())) return;
+    setDone(true);
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setDone(false), 1500);
+  };
+  return (
+    <button type="button" className={className} aria-label={label} title={done ? 'Copied' : label} onClick={() => void copy()}>
+      {done ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+    </button>
+  );
+}
+
+function CodeBlock({ node: _node, children, ...props }: ComponentPropsWithoutRef<'pre'> & { node?: unknown }) {
+  const pre = useRef<HTMLPreElement>(null);
+  return (
+    <div className="study-md-code">
+      <pre ref={pre} {...props}>{children}</pre>
+      <CopyButton className="study-md-copy" label="Copy code" text={() => (pre.current?.textContent ?? '').replace(/\n$/, '')} />
+    </div>
+  );
+}
+
+const hasPicture = (node: any): boolean => node?.tagName === 'img' || !!node?.children?.some(hasPicture);
+
+const components: Components = {
+  a: function ChatAnchor({ node, href = '', children, ...props }) {
+    const vault = useContext(VaultContext);
+    if (href.startsWith(PREFIX)) {
+      const parts = splitCitation(decodeURIComponent(href.slice(PREFIX.length)), (target) => citedNow(vault, target));
+      return <>{parts.map((part, index) => <span key={`${index}-${part.target}`}>{index > 0 && ', '}<CitationLink {...part} /></span>)}</>;
+    }
+    if (!safeHref(href)) return <>{children}</>;
+    const link = <a {...props} href={href} target="_blank" rel="noreferrer">{hasPicture(node) ? siteName(href) : children}</a>;
+    // A button cannot sit inside a link, so a linked picture gets the link beside it.
+    return hasPicture(node) ? <>{children} {link}</> : link;
+  },
+  img: ({ src, alt = '' }) => typeof src === 'string' && isWebUrl(src) ? <RemoteImage src={src} alt={alt} /> : <>{alt}</>,
+  table: ({ node: _node, ...props }) => <div className="study-md-table" tabIndex={0}><table {...props} /></div>,
+  pre: CodeBlock,
+};
+// A single tilde means "about" far more often than it means strikethrough.
+const basicPlugins: any[] = [[remarkGfm, { singleTilde: false }]];
+const plugins: any[] = [...basicPlugins, citationLinks];
+// Addresses are checked where they are drawn.
+const transformUrl = (url: string) => url;
+
+/** Your own message: the same rules for pictures and links, without citations. */
+export const UserMarkdown = memo(function UserMarkdown({ content }: { content: string }) {
+  return <ReactMarkdown remarkPlugins={basicPlugins} components={components} urlTransform={transformUrl}>{content}</ReactMarkdown>;
+});
+
+const Block = memo(function Block({ text, vaultPath }: { text: string; vaultPath: string }) {
+  const targets = useMemo(() => citationBrackets(text).flatMap(citationTargets), [text]);
   const wanted = targets.join('\n');
   const [resolved, setResolved] = useState('');
   useEffect(() => {
@@ -75,9 +142,20 @@ export function ChatMarkdown({ content, vaultPath, streaming = false }: { conten
   }, [vaultPath, wanted]);
   // The links read the cache while rendering; a new map makes them do so again.
   const current = useMemo(() => ({ ...components }), [resolved]);
+  return <ReactMarkdown remarkPlugins={plugins} components={current} urlTransform={transformUrl}>{text}</ReactMarkdown>;
+});
+
+// Link and footnote definitions apply to the whole answer, so it cannot be cut up.
+const DEFINITION = /^ {0,3}\[[^\]\n]+\]:/m;
+
+/** A chat answer with its citations shown as links to the cited notes. */
+export const ChatMarkdown = memo(function ChatMarkdown({ content, vaultPath, streaming = false }: { content: string; vaultPath: string; streaming?: boolean }) {
+  const visible = streaming ? hidePartialCitation(content) : content;
+  // Block by block, so a growing answer only parses its last one again.
+  const blocks = useMemo(() => DEFINITION.test(visible) ? [{ text: visible, start: 0 }] : answerBlocks(visible), [visible]);
   return (
     <VaultContext.Provider value={vaultPath}>
-      <ReactMarkdown remarkPlugins={plugins} components={current} urlTransform={transformUrl}>{visible}</ReactMarkdown>
+      {blocks.map((block) => <Block key={block.start} text={block.text} vaultPath={vaultPath} />)}
     </VaultContext.Provider>
   );
-}
+});

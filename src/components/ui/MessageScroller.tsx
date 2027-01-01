@@ -242,12 +242,14 @@ export function useUnseenCount(): { count: number; reset: () => void } {
     }
     const sync = () => {
       let added = 0;
-      for (const id of readIds()) {
-        if (!seenRef.current.has(id)) {
-          seenRef.current.add(id);
-          added += 1;
-        }
-      }
+      const ids = readIds();
+      // Older messages loaded above the ones already seen are not new.
+      const oldest = ids.findIndex((id) => seenRef.current.has(id));
+      ids.forEach((id, index) => {
+        if (seenRef.current.has(id)) return;
+        seenRef.current.add(id);
+        if (index > oldest) added += 1;
+      });
       if (added > 0 && awayRef.current) {
         countRef.current += added;
         setCount(countRef.current);
