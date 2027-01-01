@@ -2479,9 +2479,9 @@ html body .prism-navigation-menu .prism-navigation-item:focus:not(:focus-visible
 /* -------------------------------------------------------------------------- */
 /* GLISSE / LIQUID GLOSS ADAPTER                                              */
 /* -------------------------------------------------------------------------- */
-/* The provider writes these same values inline; this block keeps standalone
-   Glisse controls usable during tests and in any surface mounted before the
-   provider effect runs. Glisse only owns its own subtree. */
+/* On the root as well as on the provider: menus portaled to <body> are outside
+   the provider's wrapper, where glisse's own light defaults would apply. */
+:root,
 [data-glisse-theme] {
   --lg-fill: var(--color-brand-500);
   --lg-on: var(--color-brand-500);
@@ -2505,6 +2505,9 @@ html body .prism-navigation-menu .prism-navigation-item:focus:not(:focus-visible
   --lg-input-clear: var(--color-text-muted);
   --lg-corner-shape: squircle;
   --lg-press-stretch: none;
+  --lg-hover: var(--color-surface-hover);
+  --lg-separator: var(--color-border);
+  --lg-shadow: color-mix(in srgb, var(--color-base) 40%, transparent);
 }
 
 [data-glisse-backdrop] {
