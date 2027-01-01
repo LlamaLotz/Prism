@@ -565,6 +565,16 @@
   .editor-toolbar .prism-toolbar > * {
     flex: 0 0 auto;
   }
+  /* Gloss renders the actions through the Glisse toolbar: its slots must
+     keep their content width so a narrow strip scrolls instead of piling the
+     buttons on top of each other. */
+  .editor-actions .lg-toolbar {
+    flex: 0 0 auto;
+    gap: 4px;
+  }
+  .editor-actions .lg-toolbar > .lg-toolbar-slot {
+    flex: 0 0 auto;
+  }
   .editor-tools-label {
     display: none;
   }
@@ -582,7 +592,8 @@
 @container editor (max-width: 340px) {
   .editor-actions .editor-icon-group,
   .editor-actions .editor-history-button,
-  .editor-actions .prism-toolbar > :has(.editor-history-button) {
+  .editor-actions .prism-toolbar > :has(.editor-history-button),
+  .editor-actions .lg-toolbar-slot:has(.editor-history-button) {
     display: none;
   }
   .editor-menu-narrow {
