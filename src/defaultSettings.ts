@@ -60,6 +60,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     liquidGlassOpacity: 0.93,
     glossEffects: 'balanced',
     backgroundEnvironment: 'none',
+    graphBackdrop: 'prism',
     graph3dStyle: 'regular',
     brainDisplay: 'living',
     brainNodeSize: 1,
