@@ -84,7 +84,6 @@ import { currentEditorDraft, discardEditorDraft } from './services/editorDraft';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { holdSaves, pendingPaths, readDisk, redirectSaves, settleAlso, settleSaves, unsavedText } from './services/noteIO';
 import { BUSY_RETRY_MS, BUSY_WARN_MS, type BusySave, copyConflictingText, isBusyError, isOutsideChange, newestText, SavedAsConflictCopy } from './services/saveFailures';
-import { clampBrainNodeSize } from './defaultSettings';
 import type { LinkContext } from './components/editor/NoteLink';
 import { localLlmStatus } from './services/localLlm';
 import { applyTypographySettings, listCustomFonts, loadCustomFontsIntoDocument } from './services/fonts';
@@ -411,30 +410,6 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
-  const brainNodeSizeSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const handleBrainNodeSizeChange = useCallback((value: number) => {
-    const nextSize = clampBrainNodeSize(value);
-    const nextSettings: AppSettings = {
-      ...settingsRef.current,
-      appearance: { ...settingsRef.current.appearance, brainNodeSize: nextSize },
-    };
-    settingsRef.current = nextSettings;
-    setSettings((prev) =>
-      prev.appearance.brainNodeSize === nextSize
-        ? prev
-        : { ...prev, appearance: { ...prev.appearance, brainNodeSize: nextSize } },
-    );
-    if (brainNodeSizeSaveTimerRef.current) clearTimeout(brainNodeSizeSaveTimerRef.current);
-    brainNodeSizeSaveTimerRef.current = setTimeout(() => {
-      brainNodeSizeSaveTimerRef.current = null;
-      tauriAPI.saveRuntimeConfig(settingsRef.current).catch((error) => {
-        console.error('Failed to persist brain node size:', error);
-      });
-    }, 150);
-  }, []);
-  useEffect(() => () => {
-    if (brainNodeSizeSaveTimerRef.current) clearTimeout(brainNodeSizeSaveTimerRef.current);
-  }, []);
   const handleRequestBrain3D = useCallback(() => {
     if (settingsRef.current.appearance.graph3dStyle === 'brain') return;
     const nextSettings: AppSettings = {
@@ -6732,7 +6707,6 @@ export default function App() {
               graph3dStyle={settings.appearance.graph3dStyle}
               brainDisplay={settings.appearance.brainDisplay}
               brainNodeSize={settings.appearance.brainNodeSize ?? 1}
-              onBrainNodeSizeChange={handleBrainNodeSizeChange}
               onRequestBrain3D={handleRequestBrain3D}
               graphBioluminescence={settings.appearance.graphBioluminescence ?? true}
             />
