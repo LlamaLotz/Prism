@@ -52,6 +52,10 @@ pub(crate) fn classify(status: u16, headers: &HeaderMap, body: &str, now: System
     if status == 402 || (matches!(status, 400 | 403 | 429) && has(&CREDIT)) {
         return Fault::Credit;
     }
+    // One request above the whole allowance fails the same after any wait.
+    if status == 429 && lower.contains("request too large") {
+        return Fault::Other;
+    }
     let exhausted = lower.contains("resource_exhausted");
     if status == 429 || (exhausted && status >= 400) {
         if has(&DAILY) {
@@ -744,6 +748,7 @@ mod tests {
         assert_eq!(read(429, google_day), Fault::Daily { resets: None });
         assert_eq!(read(429, r#"{"error":{"code":"insufficient_quota"}}"#), Fault::Credit);
         assert_eq!(read(402, ""), Fault::Credit);
+        assert_eq!(read(429, "Request too large for model on tokens per min (TPM): Limit 30000, Requested 42000."), Fault::Other);
         assert_eq!(read(400, "Your credit balance is too low"), Fault::Credit);
         assert_eq!(read(503, "The model is overloaded"), Fault::Temporary { wait: None });
         assert_eq!(read(529, ""), Fault::Temporary { wait: None });
