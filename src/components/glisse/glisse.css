@@ -403,3 +403,28 @@ html[data-gloss-effects="off"].theme-gloss
 .lg-slider.color-gradient-slider .lg-slider-fill {
   background: transparent !important;
 }
+
+/* The spinner turns as one piece, eight steps a turn, instead of fading eight
+   blades at the screen's refresh rate. */
+.lg-spinner {
+  animation: glisse-spin 800ms steps(8) infinite;
+}
+
+.lg-spinner > span {
+  animation: none;
+  opacity: 0.05;
+}
+
+.lg-spinner > span:nth-child(2) { opacity: 0.13; }
+.lg-spinner > span:nth-child(3) { opacity: 0.21; }
+.lg-spinner > span:nth-child(4) { opacity: 0.29; }
+.lg-spinner > span:nth-child(5) { opacity: 0.36; }
+.lg-spinner > span:nth-child(6) { opacity: 0.44; }
+.lg-spinner > span:nth-child(7) { opacity: 0.52; }
+.lg-spinner > span:nth-child(8) { opacity: 0.6; }
+
+@media (prefers-reduced-motion: reduce) {
+  .lg-spinner {
+    animation: none;
+  }
+}

@@ -2,6 +2,7 @@ import {
   createContext,
   useContext,
   useEffect,
+  useMemo,
   useState,
   type CSSProperties,
   type ReactNode,
@@ -115,11 +116,14 @@ export const GlisseTheme = ({
     return () => observer.disconnect();
   }, [theme, active, effects]);
 
-  const state: GlisseThemeState = {
-    active: active ?? domState.active,
-    mode: theme ?? domState.mode,
-    effects: effects ?? domState.effects,
-  };
+  const shownActive = active ?? domState.active;
+  const shownMode = theme ?? domState.mode;
+  const shownEffects = effects ?? domState.effects;
+  // One object until the theme changes: every glass control reads it.
+  const state = useMemo<GlisseThemeState>(
+    () => ({ active: shownActive, mode: shownMode, effects: shownEffects }),
+    [shownActive, shownMode, shownEffects],
+  );
 
   useEffect(() => {
     const workspace = document.querySelector<HTMLElement>('.liquid-gloss-app');

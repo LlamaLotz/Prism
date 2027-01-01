@@ -36,7 +36,8 @@ import type { ModelPickerOption } from './components/ui/ModelPicker';
 import type { SectionId } from './components/SettingsPage';
 import type { IngestRequest } from './components/IngestModal';
 import { IngestionLogPanel } from './components/IngestionLogPanel';
-import { useIngestion } from './services/ingestionStore';
+import { useIngestionSelector } from './services/ingestionStore';
+import { setBackgroundProgress } from './services/backgroundProgress';
 import { AppSettings, SettingsApplyError, NoteFile, GraphNode, GraphLink, GraphPayload, tauriAPI } from './types';
 import type {
   CustomFontEntry,
@@ -299,14 +300,6 @@ interface VaultIndexBatchPayload {
   total: number;
 }
 
-interface VaultIndexingState {
-  active: boolean;
-  phase: string;
-  processed: number;
-  total: number;
-  error: string | null;
-}
-
 interface DeletedNoteDraft {
   vaultPath: string;
   path: string;
@@ -409,6 +402,11 @@ function deepMergeSettings<T>(defaults: T, overrides: Partial<T>): T {
   return out;
 }
 
+// Backend reports go to a store that only the sidebar's status rows read.
+const setVaultIndexing = (next: Parameters<typeof setBackgroundProgress<'indexing'>>[1]) => setBackgroundProgress('indexing', next);
+const setEmbeddingProgress = (next: EmbeddingProgress | null) => setBackgroundProgress('embedding', next);
+const setIndexMaintenanceProgress = (next: IndexMaintenanceProgress | null) => setBackgroundProgress('maintenance', next);
+
 // Renders only when what it shows changes, not with every App render.
 const TitleBar = withStableHandlers(TitleBarView);
 
@@ -510,8 +508,6 @@ export default function App() {
     addedFolders: [],
   });
   const sourceInvalidationTokenRef = useRef(0);
-  const [embeddingProgress, setEmbeddingProgress] = useState<EmbeddingProgress | null>(null);
-  const [indexMaintenanceProgress, setIndexMaintenanceProgress] = useState<IndexMaintenanceProgress | null>(null);
   // Every folder under the vault (incl. empty ones), POSIX-style relative
   // paths, from the indexer — drives the sidebar's folder tree.
   const [selectedFolder,setSelectedFolder]=useState('');
@@ -538,13 +534,6 @@ export default function App() {
     vaultDeltaFlushRef.current = null;
     vaultDeltaTimerRef.current = null;
   };
-  const [vaultIndexing, setVaultIndexing] = useState<VaultIndexingState>({
-    active: false,
-    phase: 'idle',
-    processed: 0,
-    total: 0,
-    error: null,
-  });
   const streamNotesRef = useRef<Map<string, NoteFile> | null>(null);
   const streamFlushTimerRef = useRef<number | null>(null);
   const [activeNote, setActiveNote] = useState<NoteFile | null>(null);
@@ -1446,7 +1435,11 @@ export default function App() {
   };
 
 
-  const { addLog, updateProgress, isHidden: isIngestionHidden, setHidden: setIngestionHidden, setMinimized: setIngestionMinimized } = useIngestion();
+  const addLog = useIngestionSelector((ingestion) => ingestion.addLog);
+  const updateProgress = useIngestionSelector((ingestion) => ingestion.updateProgress);
+  const isIngestionHidden = useIngestionSelector((ingestion) => ingestion.isHidden);
+  const setIngestionHidden = useIngestionSelector((ingestion) => ingestion.setHidden);
+  const setIngestionMinimized = useIngestionSelector((ingestion) => ingestion.setMinimized);
 
   // Prepare the isolated Python extractor once, at first launch (and after an
   // update changes the extractor/requirements), instead of making the first
@@ -4162,7 +4155,10 @@ export default function App() {
           setTotalVaultNotes(total);
         }
       }
-      if (Array.isArray(payload.folders) && !massiveVaultRef.current) setFolders(payload.folders);
+      if (Array.isArray(payload.folders) && !massiveVaultRef.current) {
+        const listed = payload.folders;
+        setFolders(previous => previous.length === listed.length && listed.every((folder, i) => folder === previous[i]) ? previous : listed);
+      }
       if (payload.phase === 'error') {
         setVaultIndexing({
           active: false,
@@ -6636,7 +6632,6 @@ export default function App() {
             onMoveNoteToFolder={handleMoveNoteToFolder}
             onMoveFolderToFolder={handleMoveFolderToFolder}
             vaultPath={settings.vaultPath}
-            indexing={vaultIndexing}
             onSelectVault={handleSelectVault}
             onRefresh={() => fetchNotes(undefined, { rescan: true })}
             onRunIngest={() => setIsIngestModalOpen(true)}
@@ -6682,8 +6677,6 @@ export default function App() {
             onToggleFolderSource={toggleFolderSource}
             onVisibleFoldersChange={handleVisibleFoldersChange}
             sourceInvalidation={sourceInvalidation}
-            embeddingProgress={embeddingProgress}
-            indexMaintenanceProgress={indexMaintenanceProgress}
           />
           </MaterialSurface>
         </div>
