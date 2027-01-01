@@ -16,7 +16,7 @@ import {
   MIN_LIQUID_GLASS_PANEL_OPACITY,
 } from './defaultSettings';
 import { migrateEditorMode, migrateGlossEffects, migrateLegacyGoogleModel, migrateSimilarityThreshold } from './services/settingsMigration';
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback, Suspense, lazy } from 'react';
 import {
   closeContextMenu,
   openContextMenu,
@@ -114,6 +114,8 @@ import { PanelLeftOpen } from './components/icons';
 import { ToastCenter } from './components/ui/ToastCenter';
 import { toast } from './services/toast';
 import { relocationOutcome } from './services/relocationOutcome';
+
+const AppBackdrop = lazy(() => import('./components/backdrop/AppBackdrop'));
 
 const LOCAL_STORAGE_KEY = 'prism_app_settings';
 
@@ -6461,15 +6463,18 @@ export default function App() {
     <DocumentImports folders={folders} vaultPath={settings.vaultPath} key={settings.vaultPath} request={documentReviewRequest?.vault === settings.vaultPath ? documentReviewRequest : null} onPublished={() => { void handleAgentVaultChanged(); }} onRequestHandled={() => setDocumentReviewRequest(null)}>
     <RuntimeActivity>
     <ModelServiceRecovery key={settings.vaultPath} />
-      {/* Background environment layer (behind the app, viewport-level) */}
-      {settings.appearance.backgroundEnvironment !== 'none' && (
-        <div
-          aria-hidden="true"
-          className={`prism-bg-environment prism-bg-${settings.appearance.backgroundEnvironment === 'solar-system' ? 'solar' : settings.appearance.backgroundEnvironment}`}
-        />
-      )}
     <TraceProvider notes={notes} activeNote={activeNote} layout={layout} onAutoOpen={(target) => navigateWorkspace(target)}>
     <div className="liquid-gloss-app flex flex-col h-screen w-screen bg-base text-slate-100 font-sans overflow-hidden">
+      {settings.appearance.backgroundEnvironment !== 'none' && (
+        <Suspense fallback={null}>
+          <AppBackdrop
+            scene={settings.appearance.backgroundEnvironment}
+            dark={settings.appearance.themeMode !== 'light'}
+            pureBlack={settings.appearance.themeMode !== 'light' && settings.appearance.darkVariant === 'pure-black'}
+            accent={settings.appearance.accentColor}
+          />
+        </Suspense>
+      )}
       {/* The live app shell mounts behind the splash as soon as boot completes
           (or the reveal starts), while <SplashScreen /> stays overlaid on top.
           This lets the shell crossfade in from blur + scale instead of cutting

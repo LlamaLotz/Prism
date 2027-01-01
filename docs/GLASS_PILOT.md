@@ -54,8 +54,9 @@ not reading surfaces.
 - The scene is bounded to the titlebar height; it does not wrap the app tree, so
   the app is not remounted and menus cannot be clipped by the scene.
 - System reduced-motion is mapped to the library's `reduced` motion level.
-- `titlebar-ambient` supplies an opaque in-app backdrop when the user selected
-  no background environment, so the glass has content to refract.
+- The app backdrop (`src/components/backdrop`) shows only around panels, on
+  screens with nothing on them and, in Gloss, faintly behind the sidebar and
+  titlebar. Reading surfaces stay solid and no large surface gets a blur.
 - Headless Chromium usually has no usable WebGPU adapter; tests force the
   fallback by removing `navigator.gpu`.
 
