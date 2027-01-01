@@ -26,6 +26,11 @@ pub struct EmbeddingProgress {
     pub total_notes: u64,
     pub failed_notes: u64,
     pub reason: Option<String>,
+    /// Sections of the note under way, sent only for a long one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_sections_done: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_sections_total: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

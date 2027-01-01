@@ -155,7 +155,29 @@ test('Save as notes writes a timestamped folder and both actions keep the select
   expect(notebookCalls[0].args).toMatchObject({ vaultPath: '/vault', collectionId: 'c1', keys: ['web:1'] });
 });
 
+test('the side panel says what a save could only partly do', async ({ page }) => {
+  await openNotebook(page);
+  const panel = await openDiscover(page);
+  await ask(panel);
+  await waitForResearchListener(page);
+  await emitCandidates(page);
+  await showSources(panel);
+  await panel.getByRole('checkbox', { name: 'Select Deep learning overview' }).check();
+
+  await page.evaluate(() => { (window as any).fixtureShortfall = { excerpts: 0, unreadKeys: ['web:1'] }; });
+  await panel.getByRole('button', { name: 'Save to notebook' }).click();
+  await expect(panel.getByRole('alert')).toHaveText('1 page could not be read. Nothing was added.');
+  await expect(panel.getByText(/Added \d/)).toHaveCount(0);
+
+  await page.evaluate(() => { (window as any).fixtureShortfall = { excerpts: 1, unreadKeys: [] }; });
+  await panel.getByRole('button', { name: 'Save to notebook' }).click();
+  await expect(panel.getByText(/Added 1 source to “[^”]+”\. 1 holds only the search excerpt\./)).toBeVisible();
+  await panel.getByRole('button', { name: 'Save as notes' }).click();
+  await expect(panel.getByText(/Saved 1 note to [^.]+\. 1 holds only the search excerpt\./)).toBeVisible();
+});
+
 test('Save to notebook tracks completion per destination', async ({ page }) => {
+
   await page.goto(NOTEBOOK + '?library');
   await page.getByRole('button', { name: 'Switch to assistant view' }).click();
   const options = page.getByRole('button', { name: 'Search options' });

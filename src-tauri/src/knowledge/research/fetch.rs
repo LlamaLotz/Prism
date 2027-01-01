@@ -17,8 +17,36 @@ const MAX_CHARS: usize = 240_000;
 const MAX_REDIRECTS: usize = 5;
 const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const SKIP: [&str; 9] = [
-    "nav", "footer", "header", "aside", "form", "script", "style", "noscript", "iframe",
+const SKIP: [&str; 10] = [
+    "nav", "footer", "header", "aside", "form", "script", "style", "noscript", "iframe", "template",
+];
+/// A page that answers but keeps its content back.
+pub(crate) const BLOCKED: &str = "The site did not let Prism read this page.";
+const PRIVATE_ADDRESS: &str = "Prism can't open private network addresses.";
+// Walls are short; longer text is never judged by its words.
+const LONGEST_WALL: usize = 20_000;
+const WALL_SIGNS: [&str; 31] = [
+    "enable javascript", "javascript is disabled", "javascript is required", "requires javascript",
+    "turn on javascript", "a required part of this site couldn", "checking your browser",
+    "checking if the site connection is secure", "verify you are human", "verifying you are human",
+    "verify that you are human", "verify you're human", "are you a robot", "not a robot",
+    "complete the security check", "security of your connection", "unusual traffic from your",
+    "access denied", "access to this page has been denied", "you don't have permission to access",
+    "you have been blocked", "request blocked", "request unsuccessful", "403 forbidden",
+    "pardon our interruption", "enable cookies", "complete the captcha", "solve the captcha",
+    "disable any ad blocker", "performance & security by cloudflare", "_cf_chl_opt",
+];
+const CONSENT_SIGNS: [&str; 6] = [
+    "before you continue", "we value your privacy", "we use cookies", "uses cookies",
+    "accept all cookies", "consent to the use",
+];
+const CONSENT_WORDS: [&str; 10] = [
+    "cookie", "consent", "privacy", "partners", "personali", "advertis", "accept", "reject",
+    "preferences", "settings",
+];
+const WALL_TITLES: [&str; 9] = [
+    "just a moment", "attention required", "access denied", "are you a robot", "robot check",
+    "security check", "403 forbidden", "before you continue", "pardon our interruption",
 ];
 
 pub(crate) struct FetchedPage {
@@ -267,6 +295,77 @@ fn skipped(element: &ElementRef<'_>) -> bool {
     false
 }
 
+/// Words, counting each CJK character as one: those scripts use no spaces.
+fn words(text: &str) -> usize {
+    let cjk = |c: char| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}');
+    text.split_whitespace()
+        .map(|word| match word.chars().filter(|&c| cjk(c)).count() {
+            0 => usize::from(word.chars().any(char::is_alphanumeric)),
+            many => many,
+        })
+        .sum()
+}
+
+/// Words of the sentences that hold none of the `wall` phrases.
+fn words_besides(text: &str, wall: &[&str]) -> usize {
+    text.split(['\n', '.', '!', '?'])
+        .filter(|sentence| !wall.iter().any(|sign| sentence.contains(sign)))
+        .map(words)
+        .sum()
+}
+
+fn lowered(text: &str) -> String {
+    text.to_lowercase().replace('\u{2019}', "'")
+}
+
+/// Whether this is a bot check, a demand for JavaScript or consent, a refusal
+/// or an empty page instead of the content. A sign alone is not enough: there
+/// must also be little else, so that an article about captchas passes.
+pub(crate) fn blocked_page(title: &str, text: &str) -> bool {
+    if !text.chars().any(char::is_alphanumeric) {
+        return true;
+    }
+    if text.len() > LONGEST_WALL {
+        return false;
+    }
+    let (title, text) = (lowered(title), lowered(text));
+    if words(&text) < 8 && ["loading", "please wait"].iter().any(|sign| text.contains(sign)) {
+        return true;
+    }
+    let challenged = WALL_SIGNS.iter().any(|sign| text.contains(sign));
+    // Earlier versions kept the markup and scripts of such a page, all on one line.
+    let dumped = !text.contains('\n')
+        && ["<div", "<span", "_cf_chl_opt"].iter().any(|sign| text.contains(sign));
+    if challenged && (dumped || words_besides(&text, &WALL_SIGNS) < 60) {
+        return true;
+    }
+    if WALL_TITLES.iter().any(|sign| title.contains(sign)) && words_besides(&text, &WALL_SIGNS) < 60 {
+        return true;
+    }
+    CONSENT_SIGNS.iter().any(|sign| text.contains(sign)) && words_besides(&text, &CONSENT_WORDS) < 40
+}
+
+/// A search passage that is nothing but a wall. Stricter than for a page: a
+/// passage is short even when its page is an article.
+pub(crate) fn wall_passage(passage: &str) -> bool {
+    let text = lowered(passage);
+    WALL_SIGNS.iter().any(|sign| text.contains(sign)) && words_besides(&text, &WALL_SIGNS) < 12
+}
+
+/// The text of `root` without what `SKIP` names.
+fn visible_text(root: ElementRef<'_>) -> String {
+    root.descendants()
+        .filter_map(|node| {
+            let text = node.value().as_text()?;
+            let hidden = node
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|element| SKIP.contains(&element.value().name()));
+            (!hidden).then(|| &**text)
+        })
+        .collect()
+}
+
 pub(crate) struct Extracted {
     pub title: String,
     pub text: String,
@@ -316,7 +415,7 @@ pub(crate) fn extract(html: &str) -> Extracted {
             }
         }
         if lines.is_empty() {
-            let fallback = normalize_line(&root.text().collect::<String>());
+            let fallback = normalize_line(&visible_text(root));
             if !fallback.is_empty() {
                 lines.push(fallback);
             }
@@ -343,20 +442,41 @@ pub(crate) async fn read_url(raw_url: &str) -> Result<FetchedPage, String> {
     fetch_validated(url).await
 }
 
+/// What can be refused without touching the network, so that nobody is asked
+/// to allow an address that will not be opened. `read_url` still checks all.
+pub(crate) fn refuse_local(url: &Url) -> Result<(), String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Only http and https URLs can be read".into());
+    }
+    let host = url.host_str().ok_or("URL has no host")?;
+    if private_hostname(host.trim_end_matches('.')) {
+        return Err(PRIVATE_ADDRESS.into());
+    }
+    Ok(())
+}
+
+/// Asks for permission only for an address that may be opened.
+async fn ask_first<F, Fut>(raw_url: &str, ask: F) -> Result<Url, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let url = Url::parse(raw_url).map_err(|_| "Invalid URL")?;
+    refuse_local(&url)?;
+    ask(url.to_string()).await?;
+    Ok(url)
+}
+
 pub(crate) async fn fetch_page(
     app: &tauri::AppHandle,
     raw_url: &str,
     query: &str,
 ) -> Result<FetchedPage, String> {
-    let url = Url::parse(raw_url).map_err(|_| "Invalid URL")?;
-    crate::knowledge::models::authorize_async(
-        app,
-        url.as_str(),
-        "RESEARCH",
-        query,
-        false,
-        false,
-    )
+    let url = ask_first(raw_url, |url| async move {
+        crate::knowledge::models::authorize_async(app, &url, "RESEARCH", query, false, false)
+            .await
+            .map(|_| ())
+    })
     .await?;
     read_url(url.as_str()).await
 }
@@ -372,14 +492,18 @@ pub(crate) async fn fetch_page_preauthorized(
     read_url(raw_url).await
 }
 
-/// Parsing is processor work, and a parsed page is many times its size: off the
+/// A page that keeps its content back is an error. Parsing is processor work, and a parsed page is many times its size: off the
 /// async runtime, one at a time.
 pub(crate) async fn parse(body: Vec<u8>) -> Result<Extracted, String> {
     static PARSING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let _turn = PARSING.acquire().await.map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || extract(&String::from_utf8_lossy(&body)))
+    let page = tauri::async_runtime::spawn_blocking(move || extract(&String::from_utf8_lossy(&body)))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if blocked_page(&page.title, &page.text) {
+        return Err(BLOCKED.into());
+    }
+    Ok(page)
 }
 
 async fn fetch_validated(url: Url) -> Result<FetchedPage, String> {
@@ -429,11 +553,6 @@ async fn fetch_validated(url: Url) -> Result<FetchedPage, String> {
         }
     }
     let extracted = parse(body).await?;
-    if extracted.text.is_empty() {
-        return Err(format!(
-            "SKIPPED: {url} did not contain readable article text."
-        ));
-    }
     Ok(FetchedPage {
         url: url.to_string(),
         title: if extracted.title.is_empty() {
@@ -548,5 +667,67 @@ mod tests {
         assert!(!extracted.text.contains("alert(1)"));
         assert!(!extracted.text.contains("Ignore footer"));
         assert_eq!(extracted.hash, sha256_hex(&extracted.text));
+    }
+
+    const NOSCRIPT_WALL: &str = include_str!("fixtures/noscript-wall.html");
+    const BROWSER_CHECK: &str = include_str!("fixtures/browser-check.html");
+    const ACCESS_DENIED: &str = include_str!("fixtures/access-denied.html");
+    const SHORT_ARTICLE: &str = include_str!("fixtures/short-article.html");
+    const CAPTCHA_ARTICLE: &str = include_str!("fixtures/captcha-article.html");
+
+    #[test]
+    fn a_page_without_paragraphs_still_leaves_out_code_and_chrome() {
+        let html = "<body><nav>Menu</nav><div>Only a div.<script>var hidden = 1;</script>\
+            <style>.x{}</style><noscript><b>No script</b></noscript><template>Later</template></div></body>";
+        assert_eq!(extract(html).text, "Only a div.");
+    }
+
+    #[test]
+    fn walls_and_empty_pages_are_refused_and_articles_are_read() {
+        let read = |html: &str| tauri::async_runtime::block_on(parse(html.as_bytes().to_vec())).map(|page| page.text);
+        let cookie_wall = "<title>Before you continue</title><body><p>Before you continue.</p>\
+            <p>We use cookies and data to deliver our services. If you accept all, we also show personalised ads.</p>\
+            <p>Reject all or manage your privacy settings.</p></body>";
+        let empty = "<title>App</title><body><div id=\"root\"></div><script>boot()</script></body>";
+        let loading = "<body><div>Loading, please wait</div></body>";
+        for html in [NOSCRIPT_WALL, BROWSER_CHECK, ACCESS_DENIED, cookie_wall, empty, loading] {
+            assert_eq!(read(html).err().as_deref(), Some(BLOCKED), "{html}");
+        }
+        assert!(read(SHORT_ARTICLE).unwrap().contains("Sunday afternoons"));
+        assert!(read(CAPTCHA_ARTICLE).unwrap().contains("paid solving services"));
+        assert!(read("<body><p>\u{8fd9}\u{662f}\u{4e00}\u{7bc7}\u{77ed}\u{6587}\u{7ae0}\u{3002}</p></body>").is_ok());
+    }
+
+    #[test]
+    fn a_wall_kept_by_an_earlier_version_is_recognised() {
+        let old = "<div class=\"noscript-container\"> <h1>JavaScript is disabled in your browser.</h1> </div> \
+            A required part of this site couldn\u{2019}t load. function loadScript(src) { return new Promise(function (resolve, reject) \
+            { var script = document.createElement('script'); script.onload = resolve; script.onerror = reject; script.src = src; \
+            document.body.appendChild(script); var one two three four five six seven eight nine ten eleven twelve thirteen \
+            fourteen fifteen sixteen seventeen eighteen nineteen twenty more words of script here and there }); }";
+        assert!(blocked_page("", old));
+        assert!(!blocked_page("A title", "body"));
+    }
+
+    #[test]
+    fn no_permission_is_asked_for_an_address_that_will_not_be_opened() {
+        let asked = std::cell::Cell::new(0);
+        let ask = |address: &str| {
+            tauri::async_runtime::block_on(ask_first(address, |_| {
+                asked.set(asked.get() + 1);
+                async { Ok(()) }
+            }))
+        };
+        for address in [
+            "http://192.168.1.1/", "http://10.0.0.5/admin", "http://127.0.0.1:8080/", "http://localhost/",
+            "http://localhost./", "http://[::1]/", "http://printer.local/", "https://db.internal/", "http://2130706433/",
+        ] {
+            assert_eq!(ask(address).err().as_deref(), Some(PRIVATE_ADDRESS), "{address}");
+        }
+        assert!(ask("file:///etc/passwd").is_err());
+        assert!(ask("not an address").is_err());
+        assert_eq!(asked.get(), 0);
+        assert!(ask("https://example.com/a").is_ok());
+        assert_eq!(asked.get(), 1);
     }
 }

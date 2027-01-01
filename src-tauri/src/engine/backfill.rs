@@ -3,6 +3,7 @@
 //! provenance table says, so a restart resumes where it stopped and nothing is
 //! inferred twice. While a first index runs, only the open note is embedded.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -22,6 +23,8 @@ const PAGE: i64 = 256;
 const SMALL_BACKLOG: u64 = 200;
 const IDLE_BEFORE_WORK: Duration = Duration::from_secs(15);
 const EMIT_EVERY: Duration = Duration::from_millis(500);
+/// A note of up to this many sections is done before a count would help.
+const FEW_SECTIONS: usize = 5;
 const FAILED_TASK: &str = "embedding_failed";
 const TOTALS_TASK: &str = "embedding_totals";
 /// Vaults up to this size are counted on request. Larger ones answer from the
@@ -88,6 +91,28 @@ pub fn note_opened(note_id: &str) {
 fn running() -> &'static Mutex<HashMap<String, EmbeddingProgress>> {
     static RUNNING: OnceLock<Mutex<HashMap<String, EmbeddingProgress>>> = OnceLock::new();
     RUNNING.get_or_init(Default::default)
+}
+
+/// Puts the sections of the note under way into the live figures. Returns the
+/// figures when they are due to be sent.
+fn note_section(
+    vault_id: &str,
+    done: usize,
+    total: usize,
+    sent: &Cell<Option<Instant>>,
+) -> Option<EmbeddingProgress> {
+    if total <= FEW_SECTIONS {
+        return None;
+    }
+    let mut map = running().lock().ok()?;
+    let live = map.get_mut(vault_id)?;
+    live.note_sections_done = Some(done as u64);
+    live.note_sections_total = Some(total as u64);
+    if sent.get().is_some_and(|at| at.elapsed() < EMIT_EVERY) {
+        return None;
+    }
+    sent.set(Some(Instant::now()));
+    Some(live.clone())
 }
 
 /// What the backfill needs from the application.
@@ -243,10 +268,12 @@ struct Run<'a, H: Host> {
 
 impl<H: Host> Run<'_, H> {
     fn publish(&mut self, force: bool) {
-        if let Ok(mut map) = running().lock() {
-            map.insert(self.vault_id.to_string(), self.progress.clone());
-        }
-        if force || self.last_emit.is_none_or(|at| at.elapsed() >= EMIT_EVERY) {
+        // The sections of a finished note are taken back at once.
+        let ended = running().lock().is_ok_and(|mut map| {
+            map.insert(self.vault_id.to_string(), self.progress.clone())
+                .is_some_and(|before| before.note_sections_total.is_some())
+        });
+        if force || ended || self.last_emit.is_none_or(|at| at.elapsed() >= EMIT_EVERY) {
             self.last_emit = Some(Instant::now());
             self.host.emit(&self.progress);
         }
@@ -516,6 +543,8 @@ fn run_session(
             total_notes: total,
             failed_notes: session.failed.len() as u64,
             reason: None,
+            note_sections_done: None,
+            note_sections_total: None,
         },
         session,
         long: Vec::new(),
@@ -575,6 +604,8 @@ pub fn progress(app: &tauri::AppHandle) -> Result<EmbeddingProgress, String> {
         total_notes: 0,
         failed_notes: 0,
         reason: None,
+        note_sections_done: None,
+        note_sections_total: None,
     };
     let Ok(scope) = crate::knowledge::current(app) else {
         return Ok(idle);
@@ -725,7 +756,11 @@ impl Host for AppHost<'_> {
             scope: self.job.scope.clone(),
         };
         let app = self.app.clone();
-        let between = move || {
+        let sent = Cell::new(None);
+        let between = move |done, total| {
+            if let Some(live) = note_section(&job.scope.vault_id, done, total, &sent) {
+                let _ = app.emit(EMBEDDING_PROGRESS_CHANNEL, live);
+            }
             if urgent_job_waits(&slot)? {
                 job.yield_background()?;
             }

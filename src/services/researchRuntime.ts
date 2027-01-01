@@ -18,6 +18,14 @@ export interface ResearchPreview {
   chars: number;
 }
 
+/** What a save could only partly do. */
+export interface ResearchSaveShortfall {
+  /** Saved sources that hold only a search excerpt. */
+  excerpts?: number;
+  /** Sources with no text at all; nothing was saved for them. */
+  unreadKeys?: string[];
+}
+
 export interface ResearchSubscription {
   onPhase?: (event: ResearchPhaseEvent) => void;
   onActivity?: (event: ResearchActivityEvent) => void;
@@ -60,9 +68,9 @@ export const researchRuntime = {
   saveReport: (vaultPath: string, sessionId: string) =>
     invoke<{ path: string }>('research_save_report', { vaultPath, sessionId }),
   addSources: (vaultPath: string, collectionId: string, keys: string[]) =>
-    invoke<Collection>('research_add_sources', { vaultPath, collectionId, keys }),
+    invoke<Collection & ResearchSaveShortfall>('research_add_sources', { vaultPath, collectionId, keys }),
   createNotes: (vaultPath: string, keys: string[], folder: string) =>
-    invoke<{ folder: string; paths: string[] }>('research_create_notes', { vaultPath, keys, folder }),
+    invoke<{ folder: string; paths: string[] } & ResearchSaveShortfall>('research_create_notes', { vaultPath, keys, folder }),
   addUrl: (vaultPath: string, collectionId: string, url: string) =>
     invoke<Collection>('research_add_url', { vaultPath, collectionId, url }),
   /** Saves a web page as a note; `existing` when it was saved before. */

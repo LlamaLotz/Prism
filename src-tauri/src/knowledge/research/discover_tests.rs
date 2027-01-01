@@ -597,3 +597,23 @@ fn deep_run_memory_stays_under_60_mb() {
     assert_eq!(session.stats.read, 16);
     assert!(extra < 60, "{extra} MB");
 }
+
+#[test]
+fn a_page_behind_a_wall_is_not_counted_as_read_and_keeps_its_search_text() {
+    for depth in ["discover", "deep"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = Fixture::new(Script { plan: Some(PLAN.into()), answer: REPLY.into(), ..Script::default() });
+        env.page = include_str!("fixtures/noscript-wall.html").into();
+        env.html = true;
+        let mut session = session(depth);
+        let thin = parallel_reply(&[("https://a.example/1", "Reefs", "Coral reef restoration in short.")]);
+        let (outcome, _) = run_with(&env, &mut session, inputs(dir.path()), vec![reply(200, thin)]);
+        outcome.unwrap();
+        assert!(env.events("research-phase").iter().any(|e| e["phase"] == "reading"), "{depth}");
+        assert_eq!(session.stats.read, 0, "{depth}");
+        assert!(!session.candidates[0].full_text);
+        assert_eq!(session.candidates[0].passages, ["Coral reef restoration in short."]);
+        assert!(!store::cache_dir(dir.path()).exists());
+        assert!(!env.asked.lock().unwrap().iter().flatten().any(|m| m.content.contains("JavaScript")));
+    }
+}

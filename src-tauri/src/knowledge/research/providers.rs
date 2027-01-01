@@ -114,15 +114,98 @@ pub(crate) fn clean_date(raw: &str) -> Option<String> {
         .map(|_| date.to_string())
 }
 
+fn pattern(cell: &'static OnceLock<regex::Regex>, source: &str) -> &'static regex::Regex {
+    cell.get_or_init(|| regex::Regex::new(source).expect("valid pattern"))
+}
+
+macro_rules! re {
+    ($source:expr) => {{
+        static CELL: OnceLock<regex::Regex> = OnceLock::new();
+        pattern(&CELL, $source)
+    }};
+}
+
+/// Takes the HTML out of provider text: reference markers and real tags go and
+/// entities are decoded. "x < 5", "a<b", Markdown and code stay as written.
+pub(crate) fn strip_markup(text: &str) -> String {
+    let code = re!(r"(?s)```.*?```|`[^`\n]*`");
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for span in code.find_iter(text) {
+        strip_part(&text[from..span.start()], &mut out);
+        out.push_str(span.as_str());
+        from = span.end();
+    }
+    strip_part(&text[from..], &mut out);
+    out
+}
+
+/// A raised number after a word or a space is a reference; after a figure or a
+/// symbol such as "m" or "x" it is a power.
+fn drop_references(text: &str) -> String {
+    let raised = re!(r"(?is)<sup(?:\s[^<>]*)?>(.*?)</sup\s*>");
+    let inner_tag = re!(r"<[^<>]*>");
+    let marker = re!(r"^[\[(]?\s*\d{0,3}(?:\s*[,\x{2013}-]\s*\d{1,3})*\s*[\])]?$");
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for found in raised.captures_iter(text) {
+        let whole = found.get(0).expect("the match");
+        out.push_str(&text[from..whole.start()]);
+        from = whole.end();
+        let letters = out.chars().rev().take_while(|c| c.is_alphabetic()).count();
+        let after_symbol = out.ends_with(|c: char| c.is_alphanumeric()) && letters < 3;
+        if after_symbol || !marker.is_match(inner_tag.replace_all(&found[1], "").trim()) {
+            out.push_str(whole.as_str());
+            continue;
+        }
+        let rest = &text[from..];
+        if rest.trim_start().starts_with([',', '.', ';', ':', ')']) {
+            out.truncate(out.trim_end().len());
+            from += rest.len() - rest.trim_start().len();
+        } else if out.ends_with(' ') && rest.starts_with(' ') {
+            from += 1;
+        }
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+fn strip_part(text: &str, out: &mut String) {
+    let hidden = re!(r"(?is)<!--.*?-->|<script\b[^<>]*>.*?</script\s*>|<style\b[^<>]*>.*?</style\s*>");
+    // Attributes need a value, so that "a<b and c>d" is not a tag.
+    let tag = re!(
+        r#"(?i)</?(a|abbr|article|aside|b|bdi|blockquote|br|button|caption|center|cite|code|dd|del|details|dfn|div|dl|dt|em|figcaption|figure|font|footer|h[1-6]|header|hr|i|iframe|img|ins|kbd|label|li|main|mark|nav|noscript|ol|p|pre|q|s|samp|section|small|span|strong|sub|summary|sup|svg|table|tbody|td|tfoot|th|thead|time|tr|u|ul|var|wbr|jats:[a-z-]+|mml:[a-z]+)(?:\s+[a-z_:][\w:.-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>=`]+))*\s*/?>"#
+    );
+    let entity = re!(r"&(?:#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});");
+    let text = hidden.replace_all(text, " ");
+    let text = drop_references(&text);
+    let text = tag.replace_all(&text, |found: &regex::Captures| {
+        let name = found[1].to_ascii_lowercase();
+        let inline = matches!(
+            name.as_str(),
+            "a" | "abbr" | "b" | "bdi" | "cite" | "code" | "del" | "dfn" | "em" | "font" | "i" | "ins" | "kbd" | "mark" | "q" | "s"
+                | "samp" | "small" | "span" | "strong" | "sub" | "sup" | "u" | "var" | "wbr"
+        ) || name.contains(':');
+        if inline { "" } else { " " }
+    });
+    out.push_str(&entity.replace_all(&text, |found: &regex::Captures| {
+        scraper::Html::parse_fragment(&found[0])
+            .root_element()
+            .text()
+            .collect::<String>()
+            .replace('\u{a0}', " ")
+    }));
+}
+
 fn hit(title: &str, url: &str, published: Option<&str>, passages: Vec<String>) -> Option<Hit> {
     let url = clean_url(url)?;
-    let mut title = clean_line(title, 300);
+    let mut title = clean_line(&strip_markup(title), 300);
     if title.is_empty() {
         title = super::dedupe::domain(&url);
     }
     let passages = passages
         .iter()
-        .map(|passage| clean_text(passage, MAX_EXCERPT_CHARS))
+        .map(|passage| clean_text(&strip_markup(passage), MAX_EXCERPT_CHARS))
         .filter(|passage| !passage.is_empty())
         .take(MAX_EXCERPTS)
         .collect();
@@ -132,17 +215,6 @@ fn hit(title: &str, url: &str, published: Option<&str>, passages: Vec<String>) -
         published: published.and_then(clean_date),
         passages,
     })
-}
-
-fn html_text(html: &str) -> String {
-    scraper::Html::parse_fragment(html)
-        .root_element()
-        .text()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 // ---------------------------------------------------------------------------
@@ -308,10 +380,10 @@ impl SearchProvider for Searxng {
             .iter()
             .filter_map(|item| {
                 hit(
-                    &html_text(item["title"].as_str()?),
+                    item["title"].as_str()?,
                     item["url"].as_str()?,
                     item["publishedDate"].as_str(),
-                    item["content"].as_str().map(html_text).into_iter().collect(),
+                    item["content"].as_str().map(str::to_owned).into_iter().collect(),
                 )
             })
             .take(20)
@@ -357,7 +429,7 @@ impl SearchProvider for OpenAlex {
                     .as_str()
                     .or_else(|| work["doi"].as_str())?;
                 hit(
-                    &html_text(work["display_name"].as_str()?),
+                    work["display_name"].as_str()?,
                     url,
                     work["publication_date"].as_str(),
                     vec![abstract_text(&work["abstract_inverted_index"])],
@@ -897,5 +969,27 @@ pub(crate) mod tests {
             let times = exa.times();
             assert!(times[1] - times[0] >= Duration::from_millis(200));
         });
+    }
+
+    #[test]
+    fn provider_text_loses_its_markup_and_keeps_its_signs() {
+        for (raw, clean) in [
+            ("evapotranspiration <sup>19</sup> , which", "evapotranspiration, which"),
+            ("rose<sup><a href=\"#r3\">[3,4]</a></sup> sharply<sup>1\u{2013}3</sup>.", "rose sharply."),
+            ("H<sub>2</sub>O, 10<sup>6</sup> cells per m<sup>2</sup>", "H2O, 10<sup>6</sup> cells per m<sup>2</sup>"),
+            ("<p>One</p><p><em>two</em><br/>three</p>", "One two three"),
+            ("A &amp; B&nbsp;&ndash; &#8220;C&#x201d;", "A & B \u{2013} \u{201c}C\u{201d}"),
+            ("x < 5 and y > 2, a<b and c>d, Vec<T>", "x < 5 and y > 2, a<b and c>d, Vec<T>"),
+            ("**bold** [link](https://a.example) `<div>` AT&T", "**bold** [link](https://a.example) `<div>` AT&T"),
+            ("seen<!-- not --> here<script>no()</script>", "seen here"),
+        ] {
+            let found = strip_markup(raw);
+            let found = found.split_whitespace().collect::<Vec<_>>().join(" ");
+            let clean = clean.replace("10<sup>6</sup>", "106").replace("m<sup>2</sup>", "m2");
+            assert_eq!(found, clean, "{raw}");
+        }
+        let found = hit("CO<sub>2</sub> uptake", "https://a.example/", None, vec!["Rates <sup>7</sup> fell &lt;b&gt;".into()]).unwrap();
+        assert_eq!(found.title, "CO2 uptake");
+        assert_eq!(found.passages, ["Rates fell <b>"]);
     }
 }

@@ -737,19 +737,25 @@ impl EmbeddingEngine {
         } else {
             Priority::Note
         };
+        let done = std::cell::Cell::new(0);
         ModelGate::shared().run_each(
             priority,
             &inputs,
             || {
                 crate::knowledge::jobs::checkpoint()?;
-                background.as_ref().map_or(Ok(()), |between| between())
+                background
+                    .as_ref()
+                    .map_or(Ok(()), |between| between(done.get(), inputs.len()))
             },
             |input| {
                 *self.last_used.lock().unwrap() = std::time::Instant::now();
-                self.load_model()?
+                let vector = self
+                    .load_model()?
                     .embed_prefixed(std::slice::from_ref(input))?
                     .pop()
-                    .ok_or_else(|| "Embedding model returned no output.".to_string())
+                    .ok_or_else(|| "Embedding model returned no output.".to_string())?;
+                done.set(done.get() + 1);
+                Ok(vector)
             },
         )
     }
