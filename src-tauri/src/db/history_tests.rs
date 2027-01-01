@@ -375,3 +375,115 @@ fn purging_removes_a_note_whose_whole_history_expired() {
     assert_eq!(purge_expired_history(&conn, 30).unwrap(), 2);
     assert!(list_versions(&conn, PATH).unwrap().is_empty());
 }
+
+#[test]
+fn test_patch_generate_and_apply() {
+    let old_text = "Line 1\nLine 2\nLine 3";
+    let new_text = "Line 1\nLine 2 Modified\nLine 3\nLine 4";
+
+    let patch = generate_patch(old_text, new_text);
+    assert!(!patch.is_empty());
+
+    assert_eq!(patch_text(&patch), new_text);
+}
+
+#[test]
+fn test_delta_history_engine_sqlite() {
+    let conn = open();
+
+    let path = "/vault/test.md";
+
+    // Step 1: Base recording
+    let d1 = record_note_version(&conn, path, "Version 1\nHello World").unwrap();
+    assert_eq!(d1, None);
+
+    // Step 2: No change -> no delta
+    let d2 = record_note_version(&conn, path, "Version 1\nHello World").unwrap();
+    assert_eq!(d2, None);
+
+    // Step 3: Change -> Delta 1
+    let d3 = record_note_version(&conn, path, "Version 2\nHello World\nLine 3").unwrap();
+    assert_eq!(d3, Some(1));
+
+    // Step 4: Change -> Delta 2
+    let d4 = record_note_version(&conn, path, "Version 3\nHello Universe\nLine 3").unwrap();
+    assert_eq!(d4, Some(2));
+
+    // Reconstruct latest
+    let latest = reconstruct_note_version(&conn, path, None).unwrap();
+    assert_eq!(latest, "Version 3\nHello Universe\nLine 3");
+
+    // Reconstruct at Delta 1
+    let at_d1 = reconstruct_note_version(&conn, path, Some(1)).unwrap();
+    assert_eq!(at_d1, "Version 2\nHello World\nLine 3");
+
+    // Reconstruct base (before Delta 1, e.g., target_delta_id = 0)
+    let at_base = reconstruct_note_version(&conn, path, Some(0)).unwrap();
+    assert_eq!(at_base, "Version 1\nHello World");
+}
+
+#[test]
+fn test_purge_expired_history() {
+    let conn = open();
+
+    // Fresh note: everything kept.
+    conn.execute(
+        "INSERT INTO note_history_base (note_path, original_content, created_at)
+         VALUES ('fresh', 'v0', datetime('now'))",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO note_history_deltas (note_path, delta_patch, created_at)
+         VALUES ('fresh', '+v1', datetime('now'))",
+        [],
+    )
+    .unwrap();
+
+    // Old note with only old deltas: fully purged.
+    conn.execute(
+        "INSERT INTO note_history_base (note_path, original_content, created_at)
+         VALUES ('old', 'v0', datetime('now', '-100 days'))",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO note_history_deltas (note_path, delta_patch, created_at)
+         VALUES ('old', '+v1', datetime('now', '-100 days'))",
+        [],
+    )
+    .unwrap();
+
+    // Old base with a FRESH delta: base must survive (still the newest
+    // point of a live timeline).
+    conn.execute(
+        "INSERT INTO note_history_base (note_path, original_content, created_at)
+         VALUES ('mixed', 'v0', datetime('now', '-100 days'))",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO note_history_deltas (note_path, delta_patch, created_at)
+         VALUES ('mixed', '+v1', datetime('now'))",
+        [],
+    )
+    .unwrap();
+
+    let removed = purge_expired_history(&conn, 30).unwrap();
+    // 'old' delta + 'old' base are purged; 'mixed' base survives (fresh
+    // delta), 'fresh' rows survive.
+    assert_eq!(removed, 2);
+
+    let bases: i64 = conn
+        .query_row("SELECT COUNT(*) FROM note_history_base", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bases, 2, "fresh + mixed bases must survive");
+    let deltas: i64 = conn
+        .query_row("SELECT COUNT(*) FROM note_history_deltas", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(deltas, 2, "fresh + mixed deltas must survive");
+
+    // retention_days == 0 keeps everything.
+    let removed_zero = purge_expired_history(&conn, 0).unwrap();
+    assert_eq!(removed_zero, 0);
+}
