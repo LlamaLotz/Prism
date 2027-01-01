@@ -2613,6 +2613,14 @@ html .study-chat button.study-md-media {
 .study-chat-earlier { display: flex; justify-content: center; }
 
 /* Editing study materials. */
+/* Room between the save bar and the table, and between Add option and the explanation. */
+.study-artifact-body[data-editing='true'] > .study-table { margin-top: 12px; }
+.study-artifact-body[data-kind='quiz'][data-editing='true'] fieldset[data-entry] > textarea { display: block; width: 100%; margin-top: 10px; }
+/* Header fields sit flush left like the cells below, with their buttons under them. */
+.study-artifact-body[data-kind='table'][data-editing='true'] thead th { text-align: left; }
+.study-artifact-body[data-kind='table'][data-editing='true'] thead th > input { display: block; }
+/* Row buttons line up with the middle of the row's fields. */
+.study-artifact-body[data-kind='table'][data-editing='true'] td.study-row-actions { vertical-align: middle; }
 .study-option-edit { display: flex; gap: 4px; align-items: center; }
 .study-option-edit .study-choice { flex: 1; min-width: 0; }
 .study-option-edit > button, .study-row-actions button, .study-column-actions button {
