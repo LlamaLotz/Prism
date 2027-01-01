@@ -46,7 +46,8 @@ function CitationLink({ target, cited }: { target: string; cited?: Cited }) {
     }
     window.dispatchEvent(new CustomEvent('prism-open-citation', { detail: JSON.parse(JSON.stringify(detail)) }));
   };
-  return <button type="button" className="note-link-trigger" onClick={() => void open()}>{citationLabel(target, cited)}</button>;
+  // A link, not a button: it wraps with the sentence and takes none of the panel's button styles.
+  return <a href="#" className="study-citation-link" onClick={(event) => { event.preventDefault(); void open(); }}>{citationLabel(target, cited)}</a>;
 }
 
 const components: Components = {
