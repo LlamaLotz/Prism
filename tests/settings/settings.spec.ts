@@ -32,10 +32,12 @@ for (const viewport of [
     await overlay.getByRole('button', { name: /Liquid Gloss/ }).click();
     // Wait for Glisse's selection spring to settle (a fixed timeout flakes
     // under parallel load) by polling until every thumb sits inside its
-    // selected tab before measuring the geometry.
+    // selected tab before measuring the geometry. Glisse's idle rehearsal
+    // briefly nests an inert, scaled understudy copy of a control inside the
+    // real one; only real controls carry layout geometry.
     await expect.poll(
       () =>
-        overlay.locator('.settings-segmented').evaluateAll((nodes) =>
+        overlay.locator('.settings-segmented:not([inert])').evaluateAll((nodes) =>
           nodes.every((group) => {
             const thumb = group.querySelector<HTMLElement>('.lg-segmented-thumb')?.getBoundingClientRect();
             const selected = group.querySelector<HTMLElement>('.lg-tab[data-selected]')?.getBoundingClientRect();
@@ -54,7 +56,7 @@ for (const viewport of [
       path: `output/playwright/settings-startup-view-${viewport.width}.png`,
     });
 
-    const groups = overlay.locator('.settings-segmented');
+    const groups = overlay.locator('.settings-segmented:not([inert])');
     await expect(groups.first()).toBeVisible();
     const geometry = await groups.evaluateAll((nodes) =>
       nodes.map((group) => {

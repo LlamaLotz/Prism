@@ -594,6 +594,10 @@ html .settings-page-overlay label:has(> input[type='checkbox'], > input[type='ra
 /* Settings helper copy resolves to the theme's readable secondary ink in
    every mode; raw slate-500/600 utilities fall under 4.5:1 on dark cards. */
 .settings-page-overlay :is(.text-slate-500, .text-slate-600),
+.settings-page-overlay .settings-savebar-hint {
+  color: var(--color-text-muted) !important;
+}
+
 /* Six choices (graph backdrop) share the row: the tabs shrink with the window
    and their labels take two lines before anything is pushed off screen. */
 .theme-gloss .settings-page-overlay .settings-segmented--6 {
