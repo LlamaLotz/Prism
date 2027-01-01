@@ -755,13 +755,16 @@ pub(crate) fn get_embedding_engine(
     // ort can panic when a bundled library is missing or unloadable. Catch it
     // inside the mutex lifetime so a model failure cannot poison app state.
     // The embedder is the process-wide shared EmbeddingGemma instance (also
-    // used by the structure layer), so the ONNX session is loaded once.
+    // used by the structure layer), so the ONNX session is loaded once, at the
+    // first text to embed.
     let result = engine::embeddings::initialize_safely(|| {
-        #[cfg(target_os = "windows")]
-        engine::embeddings::initialize_windows_runtime()?;
-        let embedder =
-            crate::structure::gemma::load(app_handle).map_err(sanitize_embedding_error)?;
-        EmbeddingEngine::new(&conn, embedder, &runtime_config)
+        let app = app_handle.clone();
+        let model: engine::embeddings::ModelSource = Box::new(move || {
+            engine::embeddings::initialize_safely(|| {
+                crate::structure::gemma::load(&app).map_err(sanitize_embedding_error)
+            })
+        });
+        EmbeddingEngine::on_demand(&conn, model, &runtime_config)
             .map(Arc::new)
             .map_err(sanitize_embedding_error)
     });

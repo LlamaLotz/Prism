@@ -3210,3 +3210,7 @@ interface IndexMaintenanceProgress {
 - `run_ingestion_script`: `invoke('run_ingestion_script', { vaultPath })`. It runs `ingestionScript` from the saved settings, after the usual approval. A command line passed by the window is ignored.
 - `init_linker` takes no arguments.
 - Removed, nothing called them: `linker_scan`, `linker_diff`, `linker_apply`, `read_file`, `get_relations`, `get_knowledge_blocks`, `knowledge_snapshot`.
+
+## Embedding model
+
+- The model is loaded at the first text to embed, not when a vault opens. `backfill_embeddings` with nothing pending, `find_semantic_related_notes` and `find_block_related_notes` on embedded notes do not load it.

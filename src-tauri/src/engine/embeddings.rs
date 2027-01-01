@@ -653,10 +653,14 @@ impl NoteAggregate {
     }
 }
 
+pub type ModelSource = Box<dyn Fn() -> Result<Arc<GemmaEmbedder>, String> + Send + Sync>;
+
 /// The semantic engine: shared EmbeddingGemma model + on-disk vector index.
 pub struct EmbeddingEngine {
     last_used: Mutex<std::time::Instant>,
-    embedder: Arc<GemmaEmbedder>,
+    /// Asked at every inference: the model is not held here, so that reading
+    /// stored vectors never loads it and an idle one can be freed.
+    embedder: ModelSource,
     model_signature: String,
     vectors: Arc<VectorIndex>,
     database: String,
@@ -665,13 +669,23 @@ pub struct EmbeddingEngine {
 }
 
 impl EmbeddingEngine {
-    /// Uses the already-loaded shared EmbeddingGemma embedder and opens the
-    /// vault's signature files. Vectors from other model signatures are purged
-    /// once per model change; notes are never modified, and backfill re-embeds
-    /// them in the background.
+    /// [`Self::on_demand`] with an embedder that is already loaded.
+    #[cfg(test)]
     pub fn new(
         conn: &Connection,
         embedder: Arc<GemmaEmbedder>,
+        config: &crate::config::RuntimeConfig,
+    ) -> Result<Self, String> {
+        Self::on_demand(conn, Box::new(move || Ok(embedder.clone())), config)
+    }
+
+    /// Opens the vault's signature files; `embedder` supplies the model when
+    /// text has to be embedded. Vectors from other model signatures are purged
+    /// once per model change; notes are never modified, and backfill re-embeds
+    /// them in the background.
+    pub fn on_demand(
+        conn: &Connection,
+        embedder: ModelSource,
         config: &crate::config::RuntimeConfig,
     ) -> Result<Self, String> {
         let model_signature = gemma::MODEL_SIGNATURE.to_string();
@@ -706,6 +720,10 @@ impl EmbeddingEngine {
         })
     }
 
+    pub fn load_model(&self) -> Result<Arc<GemmaEmbedder>, String> {
+        (self.embedder)()
+    }
+
     pub fn idle_for(&self) -> std::time::Duration {
         self.last_used.lock().unwrap().elapsed()
     }
@@ -728,7 +746,7 @@ impl EmbeddingEngine {
             },
             |input| {
                 *self.last_used.lock().unwrap() = std::time::Instant::now();
-                self.embedder
+                self.load_model()?
                     .embed_prefixed(std::slice::from_ref(input))?
                     .pop()
                     .ok_or_else(|| "Embedding model returned no output.".to_string())
@@ -768,7 +786,7 @@ impl EmbeddingEngine {
         given_up: Option<&AtomicBool>,
     ) -> Result<Vec<f32>, String> {
         let _turn = self.query_turn(given_up)?;
-        self.embedder
+        self.load_model()?
             .embed_search_queries(std::slice::from_ref(&text.to_string()))?
             .pop()
             .ok_or_else(|| "Embedding model returned no output.".to_string())
@@ -776,7 +794,7 @@ impl EmbeddingEngine {
 
     fn similarity_query_vector(&self, text: &str) -> Result<Vec<f32>, String> {
         let _turn = self.query_turn(None)?;
-        self.embedder
+        self.load_model()?
             .embed_similarity_queries(std::slice::from_ref(&text.to_string()))?
             .pop()
             .ok_or_else(|| "Embedding model returned no output.".to_string())
@@ -3561,6 +3579,19 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn stored_vectors_are_read_without_loading_the_model() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let engine = EmbeddingEngine::on_demand(
+            &db.conn,
+            Box::new(|| panic!("the model was loaded")),
+            &crate::config::RuntimeConfig::default(),
+        )
+        .unwrap();
+        let _ = engine.find_related(&db.conn, "/vault/a.md", 8);
+        let _ = engine.find_block_matches(&db.conn, "/vault/a.md", 8);
     }
 
     #[test]

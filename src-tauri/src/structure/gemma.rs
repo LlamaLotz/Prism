@@ -106,6 +106,12 @@ pub fn load(app: &tauri::AppHandle) -> Result<Arc<GemmaEmbedder>, String> {
     {
         return Ok(existing);
     }
+    // Two callers must not each build a session.
+    static LOADING: Mutex<()> = Mutex::new(());
+    let _loading = LOADING.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(existing) = cache().lock().ok().and_then(|slot| slot.clone()) {
+        return Ok(existing);
+    }
     let embedder = Arc::new(GemmaEmbedder::load(app)?);
     if let Ok(mut guard) = cache().lock() {
         *guard = Some(embedder.clone());
@@ -547,13 +553,9 @@ pub fn similarity_input(text: &str) -> String {
 
 impl GemmaEmbedder {
     fn load(app: &tauri::AppHandle) -> Result<Self, String> {
+        // The bundled ONNX Runtime has to be loaded before ort dereferences it.
         #[cfg(target_os = "windows")]
-        {
-            // Ensure the bundled ONNX Runtime is loaded before ort dereferences
-            // it; structure commands may invoke the embedder before the
-            // embedding engine has initialized.
-            let _ = crate::engine::embeddings::initialize_windows_runtime();
-        }
+        crate::engine::embeddings::initialize_windows_runtime()?;
         Self::load_at(&model_dir(app)?)
     }
 
@@ -577,8 +579,15 @@ impl GemmaEmbedder {
             ..Default::default()
         }));
 
+        // The CPU arena keeps the largest run's buffers for the life of the
+        // session (1.2 GB private memory against 0.1 GB without it, with
+        // identical vectors). Memory patterns only plan that arena.
         let session = Session::builder()
             .map_err(|e| format!("MODEL_UNAVAILABLE: ONNX session: {e}"))?
+            .with_execution_providers([ort::CPUExecutionProvider::default().build()])
+            .map_err(|e| format!("MODEL_UNAVAILABLE: ONNX CPU provider: {e}"))?
+            .with_memory_pattern(false)
+            .map_err(|e| format!("MODEL_UNAVAILABLE: ONNX memory pattern: {e}"))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| format!("MODEL_UNAVAILABLE: ONNX optimization: {e}"))?
             .with_intra_threads(THREADS as usize)
@@ -967,6 +976,65 @@ mod tests {
         l2_normalize(&mut vector);
         assert!((vector[0] - 0.6).abs() < 1e-6);
         assert!((vector[1] - 0.8).abs() < 1e-6);
+    }
+
+    /// Memory held by the loaded model and time spent in the session:
+    /// `PRISM_GEMMA_MODEL_DIR=… ORT_DYLIB_PATH=… cargo test --lib model_memory -- --ignored --nocapture`
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "measurement: requires PRISM_GEMMA_MODEL_DIR"]
+    fn model_memory() {
+        use windows_sys::Win32::System::ProcessStatus::{
+            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        fn megabytes() -> (usize, usize) {
+            // SAFETY: plain data, sized as stated.
+            unsafe {
+                let mut counters: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+                GetProcessMemoryInfo(
+                    GetCurrentProcess(),
+                    (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+                    std::mem::size_of_val(&counters) as u32,
+                );
+                (counters.PrivateUsage >> 20, counters.WorkingSetSize >> 20)
+            }
+        }
+        let dir = env_dir().expect("PRISM_GEMMA_MODEL_DIR");
+        let report = |when: &str| {
+            let (private, working) = megabytes();
+            println!("{when}: private {private} MB, working set {working} MB");
+        };
+        report("before");
+        let model = GemmaEmbedder::load_at(&dir).unwrap();
+        report("loaded");
+        let sentence = "Osmosis moves water across a membrane towards the saltier side. ";
+        let mut vectors = Vec::new();
+        let mut spent = std::time::Duration::ZERO;
+        // One text per run, as the app embeds, of very different lengths.
+        for repeats in [1, 4, 16, 48, 160, 2, 32, 8, 96, 1] {
+            let text = document_input("Osmosis", &[], &sentence.repeat(repeats));
+            let encoding = model.tokenizer.encode(text, true).unwrap();
+            let length = encoding.get_ids().len();
+            let ids: Vec<i64> = encoding.get_ids().iter().map(|&v| v as i64).collect();
+            let mask: Vec<i64> = encoding.get_attention_mask().iter().map(|&v| v as i64).collect();
+            let inputs = ort::inputs![
+                "input_ids" => Value::from_array(Array::from_shape_vec((1, length), ids).unwrap()).unwrap(),
+                "attention_mask" => Value::from_array(Array::from_shape_vec((1, length), mask).unwrap()).unwrap(),
+            ]
+            .unwrap();
+            let started = std::time::Instant::now();
+            let outputs = model.session.run(inputs).unwrap();
+            spent += started.elapsed();
+            let tensor = outputs["sentence_embedding"].try_extract_tensor::<f32>().unwrap();
+            vectors.extend(tensor.iter().copied());
+            report(&format!("after {length} tokens"));
+        }
+        println!("inference {} ms", spent.as_millis());
+        if let Ok(out) = std::env::var("PRISM_VECTORS_OUT") {
+            let bytes: Vec<u8> = vectors.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(out, bytes).unwrap();
+        }
     }
 
     /// Real-model smoke test. Run with:
