@@ -184,7 +184,7 @@ test('Back to notebooks after a Research request stays open in the Notebook Libr
   await page.locator('.sidebar').getByRole('button', { name: 'Research', exact: true }).click();
   await page
     .getByRole('menu', { name: 'Research options' })
-    .getByRole('menuitem', { name: 'Discover Sources', exact: true })
+    .getByRole('menuitem', { name: 'Quick research', exact: true })
     .click();
   await expect(page.locator('[data-research-sheet]')).toBeVisible({ timeout: 15000 });
   await page.getByRole('button', { name: 'Close research', exact: true }).click();

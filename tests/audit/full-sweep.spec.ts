@@ -797,7 +797,7 @@ async function sweepMainAppAtViewport(
   const searchMenu = page.getByRole('menu', { name: 'Search options' });
   await expect(searchMenu).toBeVisible();
   await checkSurface(page, `${tag} assistant-search-menu`);
-  await searchMenu.getByRole('menuitemcheckbox', { name: 'Discover sources' }).click();
+  await searchMenu.getByRole('menuitemcheckbox', { name: 'Quick research' }).click();
   await assistant.getByLabel('Message', { exact: true }).fill('Research learning');
   await assistant.getByRole('button', { name: 'Send', exact: true }).click();
   const research = page.getByRole('region', { name: 'Research' });

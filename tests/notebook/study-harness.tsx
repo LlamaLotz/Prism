@@ -38,6 +38,10 @@ if(query.has('citations')){const [x,y]=Object.keys(cited);chats.push({id:'chat-c
 Object.assign(window,{fixtureCalls:calls,fixtureMessages:messages});
 Object.defineProperty(window,'__TAURI_EVENT_PLUGIN_INTERNALS__',{value:{unregisterListener:()=>{}}});
 const eventCallbacks:Record<number,(event:any)=>void>={};const eventHandlers:Record<string,Set<number>>={};let callbackId=0;let researchSession:any=null;
+// Research sessions by id. A test seeds saved ones and changes the running one.
+const researchSessions:Record<string,any>={};const fixtureApprovals:any[]=[];let researchRuns=0;
+const fixtureSeedResearch=(rows:any[])=>{for(const row of rows)researchSessions[row.sessionId]=structuredClone(row);};
+const fixtureResearchPatch=(id:string,patch:any)=>{Object.assign(researchSessions[id],structuredClone(patch));};
 const emitEvent=(event:string,payload:unknown)=>{for(const id of eventHandlers[event]??[])eventCallbacks[id]?.({event,id,payload});};
 const podcastAudio:Record<string,number[]>={};
 let pendingChat:(()=>void)|null=null;let heldChat=false;
@@ -56,18 +60,22 @@ const fixtureFinishPodcast=()=>{
  pending.resolve({artifactId:pending.artifactId,audioPath:`/vault/.prism/study/media/${pending.artifactId}.mp3`,durationSec:312.4,sizeBytes:4997120});
  return true;
 };
-Object.assign(window,{fixtureEmit:emitEvent,fixtureEventCount:(event:string)=>eventHandlers[event]?.size??0,fixtureResearch:()=>researchSession,fixturePodcastProgress,fixtureFinishPodcast,fixtureFinishChat});
+Object.assign(window,{fixtureEmit:emitEvent,fixtureEventCount:(event:string)=>eventHandlers[event]?.size??0,fixtureResearch:()=>researchSession,fixtureSeedResearch,fixtureResearchPatch,fixtureApprovals,fixturePodcastProgress,fixtureFinishPodcast,fixtureFinishChat});
 Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(callback:(event:any)=>void)=>{const id=++callbackId;eventCallbacks[id]=callback;return id;},unregisterCallback:(id:number)=>{delete eventCallbacks[id];},invoke:async(command:string,args:any={})=>{
  calls.push({command,args});
  if(command==='plugin:event|listen'){const {event,handler}=args;(eventHandlers[event]??=new Set()).add(handler);return handler;}
  if(command==='plugin:event|unlisten'){const {event,eventId}=args;eventHandlers[event]?.delete(eventId);return;}
  if(command.startsWith('plugin:'))return 1;
  if(command==='research_start'){
-  researchSession={sessionId:'ses1',jobId:'job1',query:args.query,depth:args.depth,includeWeb:args.includeWeb,useSources:args.useSources,collectionId:args.collectionId??null,status:'running',phase:'planning',progress:0,candidates:[],addedKeys:[],error:null,created:1};
-  return {jobId:'job1',sessionId:'ses1'};
+  const run=++researchRuns;
+  researchSession=researchSessions[`ses${run}`]={sessionId:`ses${run}`,jobId:`job${run}`,followUpOf:args.followUpOf??null,query:args.query,depth:args.depth,includeWeb:args.includeWeb,useSources:args.useSources,collectionId:args.collectionId??null,status:'running',phase:'planning',progress:0,candidates:[],addedKeys:[],error:null,created:1};
+  return {jobId:researchSession.jobId,sessionId:researchSession.sessionId};
  }
- if(command==='research_get')return structuredClone(researchSession);
- if(command==='research_cancel'){if(researchSession)researchSession.status='cancelled';return;}
+ if(command==='research_get'){if(!researchSessions[args.sessionId])throw new Error('NOT_FOUND: No such research');return structuredClone(researchSessions[args.sessionId]);}
+ if(command==='research_cancel'){for(const row of Object.values(researchSessions))if(row.jobId===args.jobId){row.status='cancelled';row.phase='cancelled';}return;}
+ if(command==='research_list')return Object.values(researchSessions).sort((a,b)=>b.created-a.created).map(({sessionId,query,depth,status,created,stats,followUpOf})=>({sessionId,query,depth,status,created,stats,followUpOf}));
+ if(command==='research_delete'){delete researchSessions[args.sessionId];return null;}
+ if(command==='research_save_report')return {path:'Research/Coral reefs.md'};
  if(command==='research_add_sources'){
   const collection=collections.find(c=>c.id===args.collectionId);if(!collection)throw new Error('Notebook not found');
   const norm=(id:string)=>/^(note|web|doc):/.test(id)?id:`note:${id}`;
@@ -142,7 +150,7 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
  if(command==='study_generate'){await new Promise(r=>setTimeout(r,query.has('slowTools')?2500:350));if(query.has('failure'))throw new Error('Generation failed. Please retry.');const a={...artifacts.find(a=>a.kind===args.kind)!,id:crypto.randomUUID(),collectionId:args.collectionId,title:'New learning material'};artifacts.push(a);return a;}
  if(command==='study_export'){const format=String(args.format??'');if(!['csv','md','apkg','svg','pptx','mp3'].includes(format))throw new Error(`UNSUPPORTED_FORMAT: ${format}`);return true;}
  if(command==='study_save_as_note')return {relativePath:'Notebook/Learning/Saved Material.md'};
- if(command==='list_approvals')return [];
+ if(command==='list_approvals')return structuredClone(fixtureApprovals);
  if(command==='plan_retrieval')return {query:args.request?.query??'fixture',blocks:[],contextText:'Source material',citations:[],contextCitations:[],degraded:null};
  if(command==='web_search')return [{title:'Example result',url:'https://example.com/result',snippet:'A result snippet.'}];
  if(command==='agent_list_tools')return [{name:'read_note',description:'Read a note',requiresApproval:false,category:'read'},{name:'edit_note',description:'Prepare an edit',requiresApproval:true,category:'write'},{name:'web_search',description:'Search the web',requiresApproval:false,category:'read'}];

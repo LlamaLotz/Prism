@@ -1,6 +1,7 @@
 import { AIRoutingSettings } from './AIRoutingSettings';
 import { ProviderOnboarding } from './ProviderOnboarding';
 import { WebSearchMcpSettings } from './WebSearchMcpSettings';
+import { ResearchSettings } from './ResearchSettings';
 import { appController } from '../services/appController';
 import { toast } from '../services/toast';
 import { DEFAULT_SETTINGS, MIN_LIQUID_GLASS_OPACITY, clampBrainNodeSize } from '../defaultSettings';
@@ -2026,6 +2027,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   />
                 </div>
                 <WebSearchMcpSettings />
+                <ResearchSettings
+                  searxngUrl={draft.researchSearxngUrl ?? ''}
+                  onSearxngUrl={(researchSearxngUrl) => {
+                    if (savingRef.current) return;
+                    setJustSaved(false);
+                    toast.dismissKey('settings-save-error');
+                    setIsDirty(true);
+                    setDraft((previous) => ({ ...previous, researchSearxngUrl }));
+                  }}
+                />
               </div>
             )}
 

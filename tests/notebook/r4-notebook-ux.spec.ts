@@ -208,12 +208,12 @@ test.describe('Wave 2 notebook UX', () => {
     // Research button lives in the top Sidebar toolbar with both modes.
     const researchButton = page.locator('.sidebar').getByRole('button', { name: 'Research', exact: true });
     await expect(researchButton).toBeVisible();
-    await expect(researchButton).toHaveAttribute('title', 'Research (Discover & Deep Research)');
+    await expect(researchButton).toHaveAttribute('title', 'Research (quick or deep)');
     await researchButton.click();
     const menu = page.getByRole('menu', { name: 'Research options' });
     await expect(menu).toBeVisible();
-    await expect(menu.getByRole('menuitem', { name: 'Discover Sources', exact: true })).toBeVisible();
-    await expect(menu.getByRole('menuitem', { name: 'Deep Research', exact: true })).toBeVisible();
+    await expect(menu.getByRole('menuitem', { name: 'Quick research', exact: true })).toBeVisible();
+    await expect(menu.getByRole('menuitem', { name: 'Deep research', exact: true })).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(menu).toHaveCount(0);
   });
@@ -224,7 +224,7 @@ test.describe('Wave 2 notebook UX', () => {
     await expect(page.locator('.sidebar')).toBeVisible();
     await waitForAppRevealed(page);
     await page.locator('.sidebar').getByRole('button', { name: 'Research', exact: true }).click();
-    await page.getByRole('menu', { name: 'Research options' }).getByRole('menuitem', { name: 'Deep Research', exact: true }).click();
+    await page.getByRole('menu', { name: 'Research options' }).getByRole('menuitem', { name: 'Deep research', exact: true }).click();
     await expect(page.locator('.study-workspace')).toBeVisible({ timeout: 15000 });
     const panel = page.getByRole('region', { name: 'Research' });
     await expect(panel).toBeVisible();

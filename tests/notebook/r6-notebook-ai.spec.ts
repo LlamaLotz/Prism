@@ -219,7 +219,7 @@ test.describe('Round 6 notebook, AI agent & research UI', () => {
       await assistant.getByRole('button', { name: 'Search options' }).click();
       await assistant
         .getByRole('menu', { name: 'Search options' })
-        .getByRole('menuitemcheckbox', { name: 'Discover sources' })
+        .getByRole('menuitemcheckbox', { name: 'Quick research' })
         .click();
       await assistant.getByLabel('Message', { exact: true }).fill('Research learning');
       await assistant.getByRole('button', { name: 'Send', exact: true }).click();
