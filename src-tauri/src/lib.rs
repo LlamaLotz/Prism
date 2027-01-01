@@ -558,9 +558,9 @@ fn init_linker_blocking(app_handle: tauri::AppHandle) -> Result<(), String> {
     let path_str = path.to_string_lossy().to_string();
 
     let engine = LinkerEngine::new(&path_str)?;
-    let mut linker = state.linker.lock().unwrap();
+    let mut linker = state.linker.lock().unwrap_or_else(|p| p.into_inner());
     *linker = Some(engine);
-    let mut path_guard = state.db_path.lock().unwrap();
+    let mut path_guard = state.db_path.lock().unwrap_or_else(|p| p.into_inner());
     *path_guard = Some(path_str);
     Ok(())
 }
@@ -799,7 +799,7 @@ pub(crate) fn get_embedding_engine(
 /// automaton when the dictionary is unchanged (building it is the expensive
 /// part, and `scan_unlinked_mentions`/`write_file` run it on every save).
 pub fn cached_linker(state: &AppState, dictionary: Vec<(String, String)>) -> Arc<NoteLinker> {
-    let mut cache = state.linker_cache.lock().unwrap();
+    let mut cache = state.linker_cache.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(cached) = cache.as_ref() {
         if cached.dictionary == dictionary {
             return cached.linker.clone();
@@ -1011,7 +1011,7 @@ fn start_watching_vault_blocking(
     let resolved = path_util::resolve_vault_root(Path::new(&vault_path))?;
     let vault_path = resolved.to_string_lossy().to_string();
     {
-        let guard = state.watcher_path.lock().unwrap();
+        let guard = state.watcher_path.lock().unwrap_or_else(|p| p.into_inner());
         if guard.as_deref() == Some(vault_path.as_str()) {
             return Ok(());
         }
@@ -1020,14 +1020,14 @@ fn start_watching_vault_blocking(
     // A notify watcher owns an OS handle and must be cancelled before a new
     // vault watcher replaces it. This also makes the Watch Vault toggle take
     // effect without restarting the app.
-    if let Some(stop_tx) = state.watcher_stop.lock().unwrap().take() {
+    if let Some(stop_tx) = state.watcher_stop.lock().unwrap_or_else(|p| p.into_inner()).take() {
         let _ = stop_tx.send(());
     }
 
     let (stop_tx, stop_rx) = oneshot::channel();
     watcher::start_vault_watcher(vault_path.clone(), app_handle.clone(), stop_rx)?;
-    *state.watcher_path.lock().unwrap() = Some(vault_path);
-    *state.watcher_stop.lock().unwrap() = Some(stop_tx);
+    *state.watcher_path.lock().unwrap_or_else(|p| p.into_inner()) = Some(vault_path);
+    *state.watcher_stop.lock().unwrap_or_else(|p| p.into_inner()) = Some(stop_tx);
     Ok(())
 }
 
@@ -1039,10 +1039,10 @@ async fn stop_watching_vault(app_handle: tauri::AppHandle) -> Result<(), String>
 fn stop_watching_vault_blocking(app_handle: tauri::AppHandle) -> Result<(), String> {
     let _switch = WATCHER_SWITCH.lock().unwrap_or_else(|p| p.into_inner());
     let state = app_handle.state::<AppState>();
-    if let Some(stop_tx) = state.watcher_stop.lock().unwrap().take() {
+    if let Some(stop_tx) = state.watcher_stop.lock().unwrap_or_else(|p| p.into_inner()).take() {
         let _ = stop_tx.send(());
     }
-    *state.watcher_path.lock().unwrap() = None;
+    *state.watcher_path.lock().unwrap_or_else(|p| p.into_inner()) = None;
     Ok(())
 }
 
@@ -1069,7 +1069,7 @@ fn apply_approved_links_blocking(
 ) -> Result<(), String> {
     let state = app_handle.state::<AppState>();
     let _mutation = knowledge::operations::lock()?;
-    let mut linker = state.linker.lock().unwrap();
+    let mut linker = state.linker.lock().unwrap_or_else(|p| p.into_inner());
     let engine = linker.as_mut().ok_or("Linker engine not initialized")?;
 
     let path = Path::new(&file_path);
@@ -4565,6 +4565,24 @@ mod backend_concurrency_tests {
             linker_cache: Mutex::new(None),
             dictionary_revision: AtomicU64::new(0),
         }
+    }
+
+    #[test]
+    fn a_panic_while_holding_shared_state_does_not_break_later_commands() {
+        let state = Arc::new(test_app_state());
+        let poisoner = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.linker_cache.lock().unwrap();
+            panic!("a command failed while it held the cache");
+        })
+        .join();
+        assert!(state.linker_cache.is_poisoned());
+        cached_linker(&state, vec![("Title".into(), "id".into())]);
+
+        // The other shared slots are taken the same way.
+        let source = include_str!("lib.rs");
+        let end = source.find("mod backend_concurrency_tests").unwrap();
+        assert!(!source[..end].contains(".lock().unwrap()"));
     }
 
     #[test]
