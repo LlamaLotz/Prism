@@ -1731,7 +1731,6 @@ export interface ResearchPhaseEvent {
 export interface NotebookResearchRequest {
   key: number;
   depth: ResearchDepth;
-  query?: string;
 }
 
 export interface ResearchCandidatesEvent {

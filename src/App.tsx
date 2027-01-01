@@ -9,6 +9,7 @@ import { ModelServiceRecovery } from './components/ModelServiceRecovery';
 import { TraceProvider } from './components/trace/TraceProvider';
 import { traceRuntime } from './services/traceRuntime';
 import { AgentHud } from './components/AgentHud';
+const ResearchDialog = React.lazy(() => import('./components/research/ResearchDialog'));
 import { appController } from './services/appController';
 import {
   DEFAULT_SETTINGS,
@@ -582,6 +583,11 @@ export default function App() {
   const [highlightedSources, setHighlightedSources] = useState<{ collectionId: string; paths: Set<string> } | null>(null);
   const [notebookResearchRequest, setNotebookResearchRequest] = useState<NotebookResearchRequest | null>(null);
   const [sourcesReveal, setSourcesReveal] = useState<number | null>(null);
+  // Research outside an open notebook happens in a popup. It is loaded on first
+  // use and then kept, closed, so that a run and its text survive.
+  const [notebookIsOpen, setNotebookIsOpen] = useState(false);
+  const [researchPopup, setResearchPopup] = useState<{ vault: string; open: boolean; depth: 'discover' | 'deep'; key: number } | null>(null);
+  const researchReturnRef = useRef<HTMLElement | null>(null);
   const notebooksRef = useRef(notebooks); notebooksRef.current = notebooks;
 
   const handleSourceChooserState = useCallback((next: NotebookSourceChooserState) => {
@@ -820,6 +826,7 @@ export default function App() {
   }, [notebookSourceChooser.notebookId]);
   useEffect(() => {
     setNotebookResearchRequest(null);
+    setResearchPopup(null);
     setHighlightedSources(null);
   }, [settings.vaultPath]);
 
@@ -1295,9 +1302,14 @@ export default function App() {
     setSourcesReveal(Date.now());
   }, []);
   const handleSidebarResearch = useCallback((depth: 'discover' | 'deep') => {
-    setNotebookResearchRequest({ key: Date.now(), depth });
-    if (layout !== 'notebook') setLayout('notebook');
-  }, [layout]);
+    if (layout === 'notebook' && notebookIsOpen) {
+      setNotebookResearchRequest({ key: Date.now(), depth });
+      return;
+    }
+    researchReturnRef.current = document.activeElement as HTMLElement | null;
+    setResearchPopup({ vault: settings.vaultPath, open: true, depth, key: Date.now() });
+  }, [layout, notebookIsOpen, settings.vaultPath]);
+  const closeResearchPopup = useCallback(() => setResearchPopup(popup => popup && { ...popup, open: false }), []);
   const clearNotebookResearchRequest = useCallback(() => setNotebookResearchRequest(null), []);
 
   const [layoutElement, setLayoutElement] = useState<HTMLDivElement | null>(null);
@@ -6756,6 +6768,7 @@ export default function App() {
                   onRevealSourcesSidebar={revealSourcesSidebar}
                   researchRequest={notebookResearchRequest}
                   onResearchRequestHandled={clearNotebookResearchRequest}
+                  onNotebookOpenChange={setNotebookIsOpen}
                   onOpenNote={path => { void openNoteByRef(path); }} />
               </ErrorBoundary>
             </div>
@@ -6788,6 +6801,26 @@ export default function App() {
       )}
 
       </div>
+
+      {researchPopup && researchPopup.vault === settings.vaultPath && (
+        <ErrorBoundary fallbackTitle="Research encountered an error">
+          <React.Suspense fallback={null}>
+            <ResearchDialog
+              key={researchPopup.vault}
+              open={researchPopup.open}
+              vaultPath={researchPopup.vault}
+              request={researchPopup}
+              collections={notebooks}
+              returnFocus={researchReturnRef.current}
+              onClose={closeResearchPopup}
+              onOpenNote={path => { void openNoteByRef(path); }}
+              onOpenSettings={() => openSettings('ai')}
+              onVaultChanged={() => { void handleAgentVaultChanged(); }}
+              onAdded={persistNotebookUpdate}
+            />
+          </React.Suspense>
+        </ErrorBoundary>
+      )}
 
       {/* Full-screen Settings page */}
       <SettingsPage

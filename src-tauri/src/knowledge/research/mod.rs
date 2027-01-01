@@ -1025,6 +1025,11 @@ fn research_add_sources_blocking(
     crate::study::append_source_ids(&library, &collection_id, &normalized)
 }
 
+/// The form two addresses of one page share.
+fn page_address(url: &str) -> Result<String, String> {
+    dedupe::normalize_url(url).ok_or_else(|| "Enter a valid http(s) URL".into())
+}
+
 /// Refuses a URL that is already a source of the notebook.
 fn check_new_url(
     app: &tauri::AppHandle,
@@ -1033,7 +1038,7 @@ fn check_new_url(
     url: &str,
 ) -> Result<crate::knowledge::Scope, String> {
     let scope = crate::study::scope(app, vault_path)?;
-    let normalized_url = dedupe::normalize_url(url).ok_or("Enter a valid http(s) URL")?;
+    let normalized_url = page_address(url)?;
     {
         let library = crate::study::db(&scope)?;
         crate::study::collection(&library, collection_id)?;
