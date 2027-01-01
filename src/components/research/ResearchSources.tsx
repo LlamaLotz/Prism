@@ -53,12 +53,14 @@ const Row = memo(function Row({ candidate, selected, onSelect, onPreview }: {
   </li>;
 });
 
-export function ResearchSources({ candidates, answer, found, loading, open, onOpenChange, focus, selected, onSelect, onPreview, actions }: {
+export function ResearchSources({ candidates, answer, found, kept, loading, open, onOpenChange, focus, selected, onSelect, onPreview, actions }: {
   candidates: ResearchCandidate[];
   /** The finished answer, empty while it is still being written. */
   answer: string;
   /** Pages the searches returned; the list holds the best of them. */
   found: number;
+  /** Sources the engine lists; 0 where it does not say. */
+  kept: number;
   /** Sources are still being looked for. */
   loading: boolean;
   open: boolean;
@@ -82,6 +84,7 @@ export function ResearchSources({ candidates, answer, found, loading, open, onOp
       && (!words || `${row.title} ${siteOf(row)} ${(row.passages ?? []).join(' ')}`.toLowerCase().includes(words)));
   }, [candidates, filter, citedOnly, anyCited]);
   const handled = useRef(0);
+  const listed = kept || candidates.length;
   const tiles = useMemo(() => tileSources(candidates, answer), [candidates, answer]);
 
   useEffect(() => {
@@ -114,8 +117,8 @@ export function ResearchSources({ candidates, answer, found, loading, open, onOp
     </ul>}
     <button type="button" className="research-link research-sources__toggle" aria-expanded={open} aria-controls={open ? listId : undefined} onClick={() => onOpenChange(!open)}>
       {open ? 'Hide sources'
-        : found <= candidates.length ? `Show all ${plural(candidates.length, 'source')}`
-          : candidates.length === 1 ? 'Show the best source' : `Show the ${candidates.length} best sources`}
+        : found <= listed ? `Show all ${plural(listed, 'source')}`
+          : listed === 1 ? 'Show the best source' : `Show the ${listed} best sources`}
     </button>
     {open && <>
       <div className="research-sources__tools">

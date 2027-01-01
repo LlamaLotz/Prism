@@ -1648,6 +1648,8 @@ export interface ResearchStats {
   read: number;
   cited: number;
   seconds: number;
+  /** Sources in the session list. Absent or 0 in old sessions. */
+  kept?: number;
 }
 
 export type ResearchAnswerState = 'none' | 'writing' | 'done' | 'failed';

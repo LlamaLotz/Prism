@@ -17,7 +17,7 @@ describe('research model', () => {
     expect(session.answerState).toBe('none');
     expect(session.stats.found).toBe(0);
     expect(session.unchecked).toEqual([]);
-    expect(session.candidates.map((c) => c.key)).toEqual(['a', 'b']);
+    expect(session.candidates.map((c) => c.key)).toEqual(['b', 'a']);
   });
 
   it('keeps shown sources in place and adds new ones by number', () => {
@@ -25,6 +25,21 @@ describe('research model', () => {
     const next = mergeCandidates(first, [row('f', 5), row('d', 1), row('e', 3), row('c', 9)]);
     expect(next.map((c) => c.key)).toEqual(['c', 'd', 'e', 'f']);
     expect(mergeCandidates(next, [row('c', 2)])[0].n).toBe(9);
+  });
+
+  it('drops unnumbered rows that a numbered list leaves out', () => {
+    const shown = mergeCandidates([], [row('a'), row('b'), row('c')]);
+    expect(mergeCandidates(shown, [row('c'), row('d')]).map((c) => c.key)).toEqual(['a', 'b', 'c', 'd']);
+    const numbered = mergeCandidates(shown, [row('c', 1), row('a', 2), row('d', 3)]);
+    expect(numbered.map((c) => c.key)).toEqual(['a', 'c', 'd']);
+    // A row that has its number stays until the run is over.
+    expect(mergeCandidates(numbered, [row('d', 3)]).map((c) => c.key)).toEqual(['a', 'c', 'd']);
+  });
+
+  it('shows exactly the list of a finished session, in its order', () => {
+    const running = { ...normalizeSession(saved), status: 'running' as const, candidates: [row('x'), row('a', 1), row('y', 7)] };
+    const done = normalizeSession({ ...saved, candidates: [row('b', 2), row('a', 1)] });
+    expect(mergeSnapshot(running, done).candidates.map((c) => c.key)).toEqual(['b', 'a']);
   });
 
   it('does not let an older read shorten a running answer, nor an empty one erase a stopped answer', () => {

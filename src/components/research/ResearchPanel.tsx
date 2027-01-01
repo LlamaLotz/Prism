@@ -381,7 +381,16 @@ export function ResearchPanel({
     setFocusSource({ key, at: Date.now() });
   }, []);
 
-  const candidates = session?.candidates ?? [];
+  // A source that left the list leaves the selection with it.
+  const rows = session?.candidates;
+  useEffect(() => {
+    setSelected((current) => {
+      const left = [...current].filter((key) => rows?.some((row) => row.key === key));
+      return left.length === current.size ? current : new Set(left);
+    });
+  }, [rows]);
+
+  const candidates = rows ?? [];
   const chosen = candidates.filter((row) => selected.has(row.key) && !row.duplicateOf).map((row) => row.key);
   const notebookKeys = chosen.filter((key) => !notebookSaved[destination]?.has(key));
   const noteKeys = chosen.filter((key) => !notesSaved.has(key));
@@ -622,6 +631,7 @@ export function ResearchPanel({
         candidates={current.candidates}
         answer={finished ? current.answer : ''}
         found={found}
+        kept={current.stats.kept ?? 0}
         loading={running}
         open={listOpen}
         onOpenChange={setListOpen}

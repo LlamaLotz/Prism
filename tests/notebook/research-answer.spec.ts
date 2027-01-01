@@ -285,6 +285,27 @@ test('tiles switch to the cited sources once the answer is done', async ({ page 
   await expect(titles).toHaveText(['Reef study 6', 'Reef study 5', 'Reef study 1', 'Reef study 2']);
 });
 
+test('the finished list is the engine\u2019s, and what left it leaves the selection', async ({ page }) => {
+  const panel = await openPanel(page);
+  await startRun(page, panel);
+  await emit(page, 'research-candidates', { candidates: [1, 2, 3].map((n) => source(n, { n: null })) });
+  await panel.getByRole('button', { name: 'Show all 3 sources' }).click();
+  await panel.getByRole('checkbox', { name: 'Select Reef study 1' }).check();
+  await panel.getByRole('checkbox', { name: 'Select Reef study 2' }).check();
+
+  await emit(page, 'research-candidates', { candidates: [source(3), source(2)] });
+  await expect(panel.locator('.research-source__title')).toHaveText(['Reef study 2', 'Reef study 3']);
+  await expect(panel.getByText('1 selected')).toBeVisible();
+
+  const stats = { found: 90, sites: 40, read: 0, cited: 0, seconds: 5, kept: 2 };
+  await patch(page, 'ses1', { ...saved('ses1', { candidates: [source(3), source(2)], answer: 'Yes [3].', stats }), jobId: 'job1' });
+  await emit(page, 'research-phase', { phase: 'done', progress: 1 });
+  await expect(panel.locator('.research-source__title')).toHaveText(['Reef study 3', 'Reef study 2']);
+  await expect(panel.getByRole('checkbox', { name: 'Select Reef study 2' })).toBeChecked();
+  await panel.getByRole('button', { name: 'Hide sources' }).click();
+  await expect(panel.getByRole('button', { name: 'Show the 2 best sources' })).toBeVisible();
+});
+
 test('recent research is deleted only after confirming', async ({ page }) => {
   const panel = await openPanel(page, [saved('old')]);
   await panel.getByLabel('Actions for How are coral reefs restored?').click();

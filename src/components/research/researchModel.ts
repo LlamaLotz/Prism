@@ -63,7 +63,7 @@ export function normalizeSession(raw: ResearchSession): Session {
   const candidates = (raw.candidates ?? []).map(normalizeCandidate);
   return {
     ...raw,
-    candidates: byNumber(candidates),
+    candidates,
     addedKeys: raw.addedKeys ?? [],
     error: raw.error ?? null,
     answer: raw.answer ?? '',
@@ -84,12 +84,16 @@ function byNumber(rows: ResearchCandidate[]): ResearchCandidate[] {
 
 /**
  * Rows already shown keep their place; new ones go after them, in the order of
- * their numbers. With `keep`, a row already shown also keeps its content.
+ * their numbers. A numbered list is the engine's choice: rows without a number
+ * that it leaves out are dropped. With `keep`, a row already shown also keeps
+ * its content.
  */
 export function mergeCandidates(current: ResearchCandidate[], incoming: ResearchCandidate[], keep = false): ResearchCandidate[] {
   if (!incoming?.length) return current;
   const updates = new Map(incoming.map((row) => [row.key, normalizeCandidate(row)]));
-  const merged = current.map((row) => {
+  const numbered = incoming.some((row) => row.n != null);
+  const listed = numbered ? current.filter((row) => row.n != null || updates.has(row.key)) : current;
+  const merged = listed.map((row) => {
     const next = updates.get(row.key);
     if (!next) return row;
     updates.delete(row.key);
@@ -111,7 +115,10 @@ export function mergeSnapshot(current: Session, snapshot: Session): Session {
     jobId: current.jobId || snapshot.jobId,
     phase: finished ? snapshot.phase : current.phase || snapshot.phase,
     progress: Math.max(current.progress, snapshot.progress),
-    candidates: mergeCandidates(current.candidates, snapshot.candidates, !finished),
+    // At the end the list is the engine's, in its order. An empty one does not wipe the screen.
+    candidates: finished
+      ? (snapshot.candidates.length ? snapshot.candidates : current.candidates)
+      : mergeCandidates(current.candidates, snapshot.candidates, true),
     answer: longer(current.answer, snapshot.answer),
     answerState: !finished && current.answerState !== 'none' ? current.answerState : snapshot.answerState,
     queries: longer(current.queries, snapshot.queries),
