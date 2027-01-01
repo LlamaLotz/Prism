@@ -5183,7 +5183,11 @@ export default function App() {
       scheduleRetry(path, attempt + 1, result.error ?? '');
     } else {
       forgetRetry(key);
-      if (isOutsideChange(result.error ?? '')) await keepAsConflictCopy(path, text).catch(() => {});
+      if (isOutsideChange(result.error ?? '')) await keepAsConflictCopy(path, text).catch((copyError) => {
+        appLogger.error(`Failed to write a conflict copy of: ${path}`, copyError);
+        const name = path.split(/[\\/]/).pop()?.replace(/\.(md|markdown)$/i, '');
+        toast.error(`“${name}” was changed outside Prism, and a copy of your text could not be written. Your text is kept in Prism, not saved: open the note to see it.`, { title: 'Not saved', key: `unsaved-${key}` });
+      });
     }
   };
   const retrySaveRef = useRef(retrySave);

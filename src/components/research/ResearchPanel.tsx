@@ -4,6 +4,7 @@ import { claimInlineApproval, knowledge, releaseInlineApproval, type CloudApprov
 import { askForResearchSettings, researchRuntime, type ResearchPreview } from '../../services/researchRuntime';
 import { appController } from '../../services/appController';
 import { copyText } from '../../utils/clipboard';
+import { toast } from '../../services/toast';
 import type { ResearchDepth, ResearchSummary } from '../../types';
 import { PrismButton } from '../glisse';
 import { ChevronDown, MoreHorizontal, Plus } from '../icons';
@@ -341,7 +342,7 @@ export function ResearchPanel({
   useEffect(() => {
     if (!asking || !vaultPath) return;
     let current = true;
-    void researchRuntime.list(vaultPath).then((rows) => { if (current && Array.isArray(rows)) setHistory(rows); }).catch(() => {});
+    void researchRuntime.list(vaultPath).then((rows) => { if (current && Array.isArray(rows)) setHistory(rows); }).catch(() => { if (current) toast.error('Could not load your recent research.', { key: 'research-history' }); });
     return () => { current = false; };
   }, [asking, vaultPath]);
 

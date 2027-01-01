@@ -1069,6 +1069,9 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
     unregisterCallback: (id: number) => { delete eventCallbacks[id]; },
     invoke: async (command: string, args: any = {}) => {
       calls.push({ command, args });
+      // A spec names the commands that fail.
+      const failing = (window as any).fixtureFail?.[command];
+      if (failing) throw new Error(failing);
       if (command === 'plugin:event|listen') {
         const { event, handler } = args as { event: string; handler: number };
         (eventHandlers[event] ??= new Set()).add(handler);

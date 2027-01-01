@@ -4209,9 +4209,11 @@ const sidecarPath = (notePath: string): string => {
           icon: ClipboardPaste,
           shortcut: 'Ctrl+V',
           onSelect: () => {
-            void navigator.clipboard?.readText?.().then((text) => {
+            const failed = () => toast.error('Could not read the clipboard. Press Ctrl+V to paste.', { key: 'paste-failed' });
+            if (!navigator.clipboard?.readText) return failed();
+            void navigator.clipboard.readText().then((text) => {
               if (text) insertAtCursor(text);
-            }).catch(() => {});
+            }).catch(failed);
           },
         },
         { kind: 'separator', id: 'sep-clip' },
@@ -4928,7 +4930,7 @@ const sidecarPath = (notePath: string): string => {
                         setCopiedPath(true);
                         setTimeout(() => setCopiedPath(false), 1500);
                       })
-                      .catch(() => {});
+                      .catch(() => toast.error('Could not copy the path.', { key: 'copy-path-failed' }));
                   }}
                   title="Copy full path"
                   className="p-1 rounded-md text-slate-500 hover:text-brand-400 hover:bg-slate-800 transition-colors shrink-0"

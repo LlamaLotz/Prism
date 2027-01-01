@@ -361,6 +361,7 @@ interface PodcastProgressState {
 }
 
 // Transcript dropdowns opened in this session, kept across remounts of the material view.
+const audioLoadFailed=()=>toast.error('The saved audio for this podcast could not be loaded.',{key:'podcast-audio'});
 const openPodcastTranscripts=new Set<string>();
 
 function PodcastAudio({vaultPath,artifact:a,body,sources,onSource}:{vaultPath:string;artifact:Artifact;body:Record<string,any>;sources:StudySource[];onSource:(id:string)=>void}){
@@ -467,7 +468,10 @@ function PodcastAudio({vaultPath,artifact:a,body,sources,onSource}:{vaultPath:st
   setAudioInfo(null);setHasGenerated(false);
   if(audioUrlRef.current){URL.revokeObjectURL(audioUrlRef.current);audioUrlRef.current='';}
   setAudioUrl('');
-  void study.podcastAudio(vaultPath,a.id).then(bytes=>{if(alive)applyAudioBytes(bytes);}).catch(()=>{});
+  void study.podcastAudio(vaultPath,a.id).then(bytes=>{if(alive)applyAudioBytes(bytes);}).catch(reason=>{
+   // A podcast that has no saved audio yet fails the same read.
+   if(alive&&!/no saved audio|os error [23]\b|not found|no such file/i.test(String(reason)))audioLoadFailed();
+  });
   return ()=>{alive=false;};
  },[vaultPath,a.id,a.version,applyAudioBytes]);
 
@@ -551,7 +555,7 @@ function PodcastAudio({vaultPath,artifact:a,body,sources,onSource}:{vaultPath:st
    try{
     const bytes=await study.podcastAudio(vaultPath,a.id);
     if(mountedRef.current)applyAudioBytes(bytes);
-   }catch{/* metadata still confirms generated audio */}
+   }catch{audioLoadFailed();}
   }catch(reason){
    if(!mountedRef.current)return;
    const message=String(reason);
