@@ -239,6 +239,31 @@ fn outside_code(text: &str, change: impl Fn(&str) -> String) -> String {
         .join("\n")
 }
 
+/// The few commands a figure comes with, as signs. A command is its whole
+/// name ("\le" is not the start of "\leftarrow"); unknown ones stay as typed.
+fn plain_formula(inner: &str) -> String {
+    static WRAPPED: OnceLock<Regex> = OnceLock::new();
+    static NAMED: OnceLock<Regex> = OnceLock::new();
+    let wrapped = pattern(&WRAPPED, r"\\(?:text|mathrm)\{([^{}]*)\}");
+    let named = pattern(&NAMED, r"\\([A-Za-z]+|%)");
+    let unwrapped = wrapped.replace_all(inner, "$1");
+    named
+        .replace_all(&unwrapped, |found: &regex::Captures| {
+            match &found[1] {
+                "le" | "leq" => "\u{2264}",
+                "ge" | "geq" => "\u{2265}",
+                "times" => "\u{d7}",
+                "pm" => "\u{b1}",
+                "approx" => "\u{2248}",
+                "%" => "%",
+                "left" | "right" => "",
+                _ => return found[0].to_string(),
+            }
+            .to_string()
+        })
+        .into_owned()
+}
+
 /// Takes the dollar signs off what is clearly LaTeX, which the panel would show
 /// as typed. Money ("$5 to $10", "$5m, revenue=$6m") keeps them.
 fn without_latex(text: &str) -> String {
@@ -263,20 +288,7 @@ fn without_latex(text: &str) -> String {
         match math {
             Some((inner, end)) => {
                 out.push_str(&rest[..open]);
-                let mut inner = inner.to_string();
-                for (name, sign) in [
-                    ("\\leq", "\u{2264}"),
-                    ("\\le", "\u{2264}"),
-                    ("\\geq", "\u{2265}"),
-                    ("\\ge", "\u{2265}"),
-                    ("\\times", "\u{d7}"),
-                    ("\\pm", "\u{b1}"),
-                    ("\\approx", "\u{2248}"),
-                    ("\\%", "%"),
-                ] {
-                    inner = inner.replace(name, sign);
-                }
-                out.push_str(&inner);
+                out.push_str(&plain_formula(inner));
                 rest = &rest[end..];
             }
             None => {
@@ -662,6 +674,21 @@ mod tests {
             "`$P=0.11$`",
         ] {
             assert_eq!(tidy(money, &valid), money);
+        }
+    }
+
+    #[test]
+    fn only_whole_latex_commands_are_replaced() {
+        for (raw, shown) in [
+            (r"$\left( a \right) = 1$", "( a ) = 1"),
+            (r"$x \leftarrow y$", r"x \leftarrow y"),
+            (r"$a \geqslant b \pmod n$", r"a \geqslant b \pmod n"),
+            (r"$a \timesb = c$", r"a \timesb = c"),
+            (r"$a\le5, b\geq 2 \pm 1 \times 3 \approx 4$", "a\u{2264}5, b\u{2265} 2 \u{b1} 1 \u{d7} 3 \u{2248} 4"),
+            (r"$\text{BMI} \geq 30\,\mathrm{kg}$", "BMI \u{2265} 30\\,kg"),
+            (r"$\frac{a}{b} = 2$", r"\frac{a}{b} = 2"),
+        ] {
+            assert_eq!(tidy(raw, &BTreeSet::new()), shown, "{raw}");
         }
     }
 
