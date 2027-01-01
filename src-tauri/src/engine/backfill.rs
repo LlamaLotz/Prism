@@ -1,6 +1,7 @@
 //! Background embedding of a vault: the open note first, then recently edited
-//! notes, then the rest. Progress is whatever the provenance table says, so a
-//! restart resumes where it stopped and nothing is inferred twice.
+//! notes, then the rest, and the very long ones last. Progress is whatever the
+//! provenance table says, so a restart resumes where it stopped and nothing is
+//! inferred twice. While a first index runs, only the open note is embedded.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{params, Connection, OptionalExtension};
 use tauri::{Emitter, Manager};
 
+use crate::engine::embeddings::MAX_EMBED_CHARS;
 use crate::scale_events::{EmbeddingProgress, EMBEDDING_PROGRESS_CHANNEL};
 use crate::structure::gemma;
 
@@ -30,6 +32,11 @@ const TOTALS_MAX_AGE: i64 = 300;
 /// How often notes that met a busy database are tried again in one run. What
 /// is still pending after that is picked up by the next run.
 const BUSY_ROUNDS: usize = 3;
+/// How often a run counts the notes of its vault again. A count that takes long
+/// is made less often: it gets at most a hundredth of the time.
+const COUNT_EVERY: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 2000 });
+const COUNT_SHARE: u32 = if cfg!(test) { 0 } else { 100 };
+const WAITING_FOR_INDEX: &str = "Waiting until all notes are indexed.";
 
 /// Whether the vault's own folder is there. Without it (a drive unplugged, a
 /// share down) no file says anything about its note.
@@ -52,7 +59,7 @@ const PENDING: &str = "(NOT EXISTS (SELECT 1 FROM knowledge_embedding_provenance
 
 pub(crate) fn page_sql() -> String {
     format!(
-        "SELECT n.id, n.path, n.updated_at, {PENDING} FROM knowledge_notes n
+        "SELECT n.id, n.path, n.updated_at, {PENDING}, n.hash FROM knowledge_notes n
          WHERE n.vault_id=?1 AND n.deleted=0 AND (n.updated_at, n.id) < (?3, ?4)
          ORDER BY n.updated_at DESC, n.id DESC LIMIT ?5"
     )
@@ -60,7 +67,7 @@ pub(crate) fn page_sql() -> String {
 
 fn open_note_sql() -> String {
     format!(
-        "SELECT {PENDING} FROM knowledge_notes n
+        "SELECT {PENDING}, n.hash FROM knowledge_notes n
          WHERE n.path=?3 AND n.vault_id=?1 AND n.deleted=0"
     )
 }
@@ -87,10 +94,11 @@ fn running() -> &'static Mutex<HashMap<String, EmbeddingProgress>> {
 pub trait Host {
     /// Fails once the job is cancelled or the vault changes.
     fn check(&self) -> Result<(), String>;
-    fn embed(&self, path: &str, content: &str) -> Result<(), String>;
+    /// `pausable`: whether the user also comes first between two model runs.
+    fn embed(&self, path: &str, content: &str, pausable: bool) -> Result<(), String>;
     /// Why large backlogs should wait right now.
     fn blocked(&self) -> Option<String>;
-    /// Releases the job slot and waits a moment.
+    /// Waits a moment without holding the job slot.
     fn wait(&self) -> Result<(), String>;
     fn emit(&self, progress: &EmbeddingProgress);
     /// Before each try of a run.
@@ -103,14 +111,16 @@ fn error(e: rusqlite::Error) -> String {
     format!("STORAGE_ERROR: {e}")
 }
 
-fn counts(conn: &Connection, vault_id: &str, model: &str) -> Result<(u64, u64), String> {
+fn note_count(conn: &Connection, vault_id: &str) -> Result<u64, String> {
     let total: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM knowledge_notes WHERE vault_id=?1 AND deleted=0",
-            [vault_id],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT count(*) FROM knowledge_notes WHERE vault_id=?1 AND deleted=0")
+        .and_then(|mut stmt| stmt.query_row([vault_id], |r| r.get(0)))
         .map_err(error)?;
+    Ok(total.max(0) as u64)
+}
+
+fn counts(conn: &Connection, vault_id: &str, model: &str) -> Result<(u64, u64), String> {
+    let total = note_count(conn, vault_id)?;
     let embedded: i64 = conn
         .query_row(
             &format!(
@@ -121,7 +131,7 @@ fn counts(conn: &Connection, vault_id: &str, model: &str) -> Result<(u64, u64), 
             |r| r.get(0),
         )
         .map_err(error)?;
-    Ok((embedded.max(0) as u64, total.max(0) as u64))
+    Ok((embedded.max(0) as u64, total))
 }
 
 fn store_totals(conn: &Connection, vault_id: &str, totals: (u64, u64)) -> Result<(), String> {
@@ -201,10 +211,18 @@ fn recount_behind(app: &tauri::AppHandle, vault_id: &str) {
 struct Session {
     /// Notes embedded by all tries.
     done: usize,
-    /// Notes already attempted out of order (the ones that were open).
-    attempted: HashSet<String>,
-    /// Notes that could not be embedded: counted once, not tried again.
+    /// Notes tried that are still pending, with the indexed hash they had: not
+    /// tried again before that changes.
+    skip: HashMap<String, String>,
+    /// Notes that could not be embedded.
     failed: HashSet<String>,
+    /// Notes to try again: the database was busy.
+    busy: Vec<String>,
+}
+
+/// A note of this size takes minutes: it is left for last.
+fn is_long(path: &str) -> bool {
+    std::fs::metadata(path).is_ok_and(|file| file.len() > MAX_EMBED_CHARS as u64)
 }
 
 struct Run<'a, H: Host> {
@@ -213,8 +231,10 @@ struct Run<'a, H: Host> {
     host: &'a H,
     progress: EmbeddingProgress,
     session: &'a mut Session,
-    /// Notes to try again: the database was busy.
-    busy: Vec<String>,
+    /// Long notes, left until there is nothing else to do.
+    long: Vec<String>,
+    /// When the notes were last counted, and how long that took.
+    counted: Option<(Instant, Duration)>,
     last_emit: Option<Instant>,
 }
 
@@ -229,35 +249,95 @@ impl<H: Host> Run<'_, H> {
         }
     }
 
-    /// Blocks while a large backlog should not be worked on.
-    fn hold(&mut self) -> Result<(), String> {
+    /// Keeps the total right while notes come and go.
+    fn follow_total(&mut self) -> Result<(), String> {
+        if self
+            .counted
+            .is_some_and(|(at, took)| at.elapsed() < COUNT_EVERY.max(took * COUNT_SHARE))
+        {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let total = note_count(self.conn, self.vault_id)?;
+        self.counted = Some((Instant::now(), started.elapsed()));
+        if self.progress.total_notes != total {
+            self.progress.total_notes = total;
+            self.last_emit = None;
+        }
+        let left = total.saturating_sub(self.progress.failed_notes);
+        self.progress.embedded_notes = self.progress.embedded_notes.min(left);
+        Ok(())
+    }
+
+    fn set_state(&mut self, state: &str, reason: Option<String>) {
+        let changed = self.progress.state != state || self.progress.reason != reason;
+        self.progress.state = state.into();
+        self.progress.reason = reason;
+        self.publish(changed);
+    }
+
+    fn large_backlog(&self) -> bool {
+        let handled = self.progress.embedded_notes + self.progress.failed_notes;
+        self.progress.total_notes.saturating_sub(handled) > SMALL_BACKLOG
+    }
+
+    /// Blocks while a large backlog, or a long note, should not be worked on.
+    fn hold(&mut self, long: bool) -> Result<(), String> {
         loop {
             self.host.check()?;
-            let backlog = self
-                .progress
-                .total_notes
-                .saturating_sub(self.progress.embedded_notes + self.progress.failed_notes);
-            let reason = self.host.blocked().filter(|_| backlog > SMALL_BACKLOG);
-            let state = if reason.is_some() { "paused" } else { "running" };
-            let changed = self.progress.state != state || self.progress.reason != reason;
-            self.progress.state = state.into();
-            self.progress.reason = reason;
-            self.publish(changed);
-            if self.progress.reason.is_none() {
+            self.follow_total()?;
+            let reason = self
+                .host
+                .blocked()
+                .filter(|_| long || self.large_backlog());
+            let paused = reason.is_some();
+            self.set_state(if paused { "paused" } else { "running" }, reason);
+            if !paused {
                 return Ok(());
             }
             self.host.wait()?;
         }
     }
 
+    /// A first index still adds notes and needs the processor. Only the note
+    /// the user looks at is embedded until it has completed.
+    fn await_index(&mut self, model: &str) -> Result<(), String> {
+        while crate::vault_tree::first_index_pending(self.conn, self.vault_id) {
+            self.host.check()?;
+            self.follow_total()?;
+            self.take_open_note(model)?;
+            self.set_state("paused", Some(WAITING_FOR_INDEX.into()));
+            self.host.wait()?;
+        }
+        Ok(())
+    }
+
+    /// The indexed hash of the note at `path` while it is there and pending.
+    fn pending_hash(&self, path: &str, model: &str) -> Result<Option<String>, String> {
+        let row: Option<(bool, String)> = self
+            .conn
+            .prepare_cached(&open_note_sql())
+            .map_err(error)?
+            .query_row(params![self.vault_id, model, path], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(error)?;
+        Ok(row.and_then(|(pending, hash)| pending.then_some(hash)))
+    }
+
+    fn skipped(&self, path: &str, hash: &str) -> bool {
+        self.session.skip.get(path).is_some_and(|tried| tried == hash)
+    }
+
     /// One unreadable or failing note is counted and skipped. A busy database
     /// says nothing about the note, and a note whose file is gone (renamed,
     /// deleted, or about to be) is not a failure. Without the vault's folder
     /// the run stops.
-    fn embed(&mut self, path: &str) -> Result<(), String> {
+    fn embed(&mut self, path: &str, hash: String, pausable: bool) -> Result<(), String> {
         let outcome = std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
-            .and_then(|content| self.host.embed(path, &content));
+            .and_then(|content| self.host.embed(path, &content, pausable));
         if outcome.is_ok() {
             self.progress.embedded_notes += 1;
             self.session.done += 1;
@@ -265,23 +345,31 @@ impl<H: Host> Run<'_, H> {
         // A cancelled job fails inside the embed call; report that, not a bad note.
         self.host.check()?;
         match outcome {
-            Ok(()) => {}
-            Err(e) if crate::db::is_busy(&e) => self.busy.push(path.to_string()),
-            Err(e) if !vault_there(self.conn, self.vault_id) => {
-                return Err(format!("The vault folder is not available: {e}"));
-            }
-            Err(e)
-                if !std::path::Path::new(path).exists()
-                    || crate::purge::in_deleted_folders(self.conn, self.vault_id)?(path) =>
-            {
-                log::debug!("a note left before it was embedded: {e}");
+            Ok(()) => {
+                self.session.failed.remove(path);
+                self.session.skip.remove(path);
+                // The index can be behind the file: the note stays pending.
+                if let Some(hash) = self.pending_hash(path, gemma::MODEL_SIGNATURE)? {
+                    self.session.skip.insert(path.to_string(), hash);
+                }
             }
             Err(e) => {
-                log::warn!("could not embed a note: {e}");
-                self.session.failed.insert(path.to_string());
-                self.progress.failed_notes = self.session.failed.len() as u64;
+                self.session.skip.insert(path.to_string(), hash);
+                if crate::db::is_busy(&e) {
+                    self.session.busy.push(path.to_string());
+                } else if !vault_there(self.conn, self.vault_id) {
+                    return Err(format!("The vault folder is not available: {e}"));
+                } else if !std::path::Path::new(path).exists()
+                    || crate::purge::in_deleted_folders(self.conn, self.vault_id)?(path)
+                {
+                    log::debug!("a note left before it was embedded: {e}");
+                } else {
+                    log::warn!("could not embed a note: {e}");
+                    self.session.failed.insert(path.to_string());
+                }
             }
         }
+        self.progress.failed_notes = self.session.failed.len() as u64;
         self.publish(false);
         Ok(())
     }
@@ -290,39 +378,34 @@ impl<H: Host> Run<'_, H> {
         let Some(path) = opened().lock().ok().and_then(|slot| slot.clone()) else {
             return Ok(());
         };
-        if self.session.attempted.contains(&path) || self.session.failed.contains(&path) {
-            return Ok(());
-        }
-        let pending: Option<bool> = self
-            .conn
-            .prepare_cached(&open_note_sql())
-            .map_err(error)?
-            .query_row(params![self.vault_id, model, path], |r| r.get(0))
-            .optional()
-            .map_err(error)?;
-        if pending == Some(true) {
-            self.session.attempted.insert(path.clone());
-            self.embed(&path)?;
-        }
-        Ok(())
-    }
-
-    fn retry_busy(&mut self) -> Result<(), String> {
-        for _ in 0..BUSY_ROUNDS {
-            if self.busy.is_empty() {
-                break;
-            }
-            self.host.wait()?;
-            for path in std::mem::take(&mut self.busy) {
-                self.hold()?;
-                self.embed(&path)?;
+        if let Some(hash) = self.pending_hash(&path, model)? {
+            if !self.skipped(&path, &hash) {
+                // The user waits for this one: only a long note makes way.
+                self.embed(&path, hash, is_long(&path))?;
             }
         }
         Ok(())
     }
 
-    fn all(&mut self, model: &str) -> Result<(), String> {
+    /// Embeds `path` if it is still pending and was not tried as it is now.
+    fn take(&mut self, path: &str, model: &str, long: bool) -> Result<bool, String> {
+        self.hold(long)?;
+        self.take_open_note(model)?;
+        match self.pending_hash(path, model)? {
+            Some(hash) if !self.skipped(path, &hash) => {
+                let pausable = long || self.large_backlog();
+                self.embed(path, hash, pausable)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// One pass over the notes written since `since`, newest first. Returns how
+    /// many were tried; long ones are only listed.
+    fn pass(&mut self, model: &str, since: i64) -> Result<usize, String> {
         let mut after = (i64::MAX, String::new());
+        let mut tried = 0;
         loop {
             self.host.check()?;
             let mut pending = Vec::new();
@@ -333,10 +416,18 @@ impl<H: Host> Run<'_, H> {
                     .query(params![self.vault_id, model, after.0, after.1, PAGE])
                     .map_err(error)?;
                 while let Some(row) = rows.next().map_err(error)? {
+                    let updated: i64 = row.get(2).map_err(error)?;
+                    if updated < since {
+                        break;
+                    }
                     seen += 1;
-                    after = (row.get(2).map_err(error)?, row.get(0).map_err(error)?);
+                    after = (updated, row.get(0).map_err(error)?);
                     if row.get::<_, bool>(3).map_err(error)? {
-                        pending.push(row.get::<_, String>(1).map_err(error)?);
+                        let path: String = row.get(1).map_err(error)?;
+                        let hash: String = row.get(4).map_err(error)?;
+                        if !self.skipped(&path, &hash) {
+                            pending.push(path);
+                        }
                     }
                 }
             }
@@ -346,15 +437,50 @@ impl<H: Host> Run<'_, H> {
                 if leaving(&path) {
                     continue;
                 }
-                self.hold()?;
-                self.take_open_note(model)?;
-                if !self.session.attempted.contains(&path) && !self.session.failed.contains(&path) {
-                    self.embed(&path)?;
+                if is_long(&path) {
+                    if !self.long.contains(&path) {
+                        self.long.push(path);
+                    }
+                } else if self.take(&path, model, false)? {
+                    tried += 1;
                 }
             }
             if seen < PAGE {
+                return Ok(tried);
+            }
+        }
+    }
+
+    /// Runs passes until nothing is left to try: notes written or changed
+    /// meanwhile are taken up in the same run.
+    fn all(&mut self, model: &str) -> Result<(), String> {
+        let mut since = i64::MIN;
+        let mut busy_rounds = 0;
+        loop {
+            self.await_index(model)?;
+            let now: i64 = self
+                .conn
+                .query_row("SELECT unixepoch()", [], |r| r.get(0))
+                .map_err(error)?;
+            let tried = self.pass(model, since)?;
+            since = now - 1;
+            if tried > 0 {
+                continue;
+            }
+            if !self.session.busy.is_empty() && busy_rounds < BUSY_ROUNDS {
+                busy_rounds += 1;
+                self.host.wait()?;
+                for path in std::mem::take(&mut self.session.busy) {
+                    self.session.skip.remove(&path);
+                    self.take(&path, model, false)?;
+                }
+                continue;
+            }
+            if self.long.is_empty() {
                 return Ok(());
             }
+            let path = self.long.remove(0);
+            self.take(&path, model, true)?;
         }
     }
 }
@@ -388,10 +514,18 @@ fn run_session(
             reason: None,
         },
         session,
-        busy: Vec::new(),
+        long: Vec::new(),
+        counted: None,
         last_emit: None,
     };
-    let result = run.all(model).and_then(|()| run.retry_busy());
+    let result = run.all(model).and_then(|()| {
+        // Everything was looked at: what is not left over is embedded.
+        run.counted = None;
+        run.follow_total()?;
+        let left = run.session.skip.len() as u64;
+        run.progress.embedded_notes = run.progress.total_notes.saturating_sub(left);
+        Ok(())
+    });
     run.progress.state = "idle".into();
     run.progress.reason = None;
     if let Err(e) = store_totals(
@@ -504,6 +638,53 @@ fn urgent_job_waits(conn: &Connection) -> Result<bool, String> {
         .map_err(error)
 }
 
+/// How often a paused run looks whether it may go on.
+const PAUSE_LOOK: Duration = Duration::from_millis(500);
+
+fn user_comes_first() -> Option<String> {
+    if power::on_battery() {
+        Some("Paused while running on battery.".into())
+    } else if power::input_idle().is_some_and(|idle| idle < IDLE_BEFORE_WORK) {
+        Some("Paused while you are working.".into())
+    } else {
+        None
+    }
+}
+
+/// Waits while `blocked` gives a reason. `announce` hears each new reason, and
+/// `None` once the work goes on.
+fn pause_while(
+    blocked: impl Fn() -> Option<String>,
+    mut announce: impl FnMut(Option<String>),
+    mut wait: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut said = None;
+    while let Some(reason) = blocked() {
+        if said.as_ref() != Some(&reason) {
+            announce(Some(reason.clone()));
+            said = Some(reason);
+        }
+        wait()?;
+    }
+    if said.is_some() {
+        announce(None);
+    }
+    Ok(())
+}
+
+/// A pause between two model runs of one note, as the window shows it.
+fn announce_pause(app: &tauri::AppHandle, vault_id: &str, reason: Option<String>) {
+    let live = running().lock().ok().and_then(|mut map| {
+        let live = map.get_mut(vault_id)?;
+        live.state = if reason.is_some() { "paused" } else { "running" }.into();
+        live.reason = reason;
+        Some(live.clone())
+    });
+    if let Some(live) = live {
+        let _ = app.emit(EMBEDDING_PROGRESS_CHANNEL, live);
+    }
+}
+
 struct AppHost<'a> {
     app: &'a tauri::AppHandle,
     job: &'a crate::knowledge::jobs::JobContext,
@@ -519,7 +700,7 @@ impl Host for AppHost<'_> {
         self.job.yield_background()
     }
 
-    fn embed(&self, path: &str, content: &str) -> Result<(), String> {
+    fn embed(&self, path: &str, content: &str, pausable: bool) -> Result<(), String> {
         // Fetched per note so a long pause lets the idle model be unloaded.
         let state = self.app.state::<crate::AppState>();
         let engine = crate::get_embedding_engine(&state, self.app)?;
@@ -532,9 +713,17 @@ impl Host for AppHost<'_> {
             id: self.job.id.clone(),
             scope: self.job.scope.clone(),
         };
+        let app = self.app.clone();
         let between = move || {
             if urgent_job_waits(&slot)? {
                 job.yield_background()?;
+            }
+            if pausable {
+                pause_while(
+                    user_comes_first,
+                    |reason| announce_pause(&app, &job.scope.vault_id, reason),
+                    || job.park(PAUSE_LOOK),
+                )?;
             }
             job.check()
         };
@@ -552,19 +741,11 @@ impl Host for AppHost<'_> {
     }
 
     fn blocked(&self) -> Option<String> {
-        if power::on_battery() {
-            Some("Paused while running on battery.".into())
-        } else if power::input_idle().is_some_and(|idle| idle < IDLE_BEFORE_WORK) {
-            Some("Paused while you are working.".into())
-        } else {
-            None
-        }
+        user_comes_first()
     }
 
     fn wait(&self) -> Result<(), String> {
-        self.job.yield_background()?;
-        std::thread::sleep(Duration::from_millis(500));
-        Ok(())
+        self.job.park(PAUSE_LOOK)
     }
 
     fn emit(&self, progress: &EmbeddingProgress) {

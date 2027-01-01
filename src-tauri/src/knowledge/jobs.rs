@@ -429,6 +429,28 @@ impl JobContext {
         }
         Ok(())
     }
+    /// Gives the slot up for `pause`, and takes it again behind every job of
+    /// it that waits: a paused background job stands in nobody's way.
+    pub fn park(&self, pause: std::time::Duration) -> Result<(), String> {
+        self.check()?;
+        let c = crate::db::init_db(&self.app)?;
+        let parked = set_parked(&c, &self.id)?;
+        if parked {
+            notify_job_released();
+        }
+        std::thread::sleep(pause);
+        if !parked {
+            return self.check();
+        }
+        loop {
+            self.check()?;
+            let observed = release_generation();
+            if claim_parked(&c, &self.id)? {
+                return Ok(());
+            }
+            wait_for_job_release(observed);
+        }
+    }
     pub fn progress(&self, value: f64) -> Result<(), String> {
         self.check()?;
         let c = crate::db::init_db(&self.app)?;
@@ -652,6 +674,24 @@ fn claim(c: &Connection, id: &str, priority: i64) -> Result<bool, String> {
         .map_err(|e| e.to_string())?;
     Ok(n == 1)
 }
+/// A parked job is queued below every priority in use.
+fn set_parked(c: &Connection, id: &str) -> Result<bool, String> {
+    c.execute(
+        // -1 already: a row reused after it was interrupted while parked.
+        "UPDATE knowledge_jobs SET state='queued',priority=-1 WHERE id=?1 AND state='running' AND priority<=0",
+        [id],
+    )
+    .map(|n| n == 1)
+    .map_err(|e| e.to_string())
+}
+fn claim_parked(c: &Connection, id: &str) -> Result<bool, String> {
+    c.execute(
+        "UPDATE knowledge_jobs SET priority=0 WHERE id=?1 AND state='queued' AND priority=-1",
+        [id],
+    )
+    .map_err(|e| e.to_string())?;
+    claim(c, id, 0)
+}
 pub fn resume_embeddings(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let Ok(scope) = super::current(&app) else {
@@ -693,6 +733,30 @@ pub fn resume_embeddings(app: tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_parked_backfill_leaves_its_slot_to_others() {
+        let c = db();
+        c.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let job = |id: &str, state: &str| {
+            c.execute(
+                "INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload,created_at)
+                 VALUES(?1,'v','EMBED_BACKFILL',?1,0,?2,'{}',?3)",
+                params![id, state, id.len()],
+            )
+            .unwrap();
+        };
+        job("one", "running");
+        job("other", "queued");
+        assert!(!claim(&c, "other", 0).unwrap());
+        assert!(set_parked(&c, "one").unwrap());
+        // Though the parked one is older, the other gets the slot.
+        assert!(claim(&c, "other", 0).unwrap());
+        assert!(!claim_parked(&c, "one").unwrap());
+        c.execute("UPDATE knowledge_jobs SET state='succeeded' WHERE id='other'", [])
+            .unwrap();
+        assert!(claim_parked(&c, "one").unwrap());
+        assert_eq!(state(&c, "one").unwrap(), "running");
+    }
     fn db() -> Connection {
         let c = Connection::open_in_memory().unwrap();
         super::super::schema::migrate(&c).unwrap();
