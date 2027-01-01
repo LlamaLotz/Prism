@@ -2,14 +2,16 @@
 //
 // ?view=brain|3d|2d   which graph (default brain)
 // ?nodes=N            ring of N notes (default 60)
+// ?scene= ?mode=light|black ?pattern=   backdrop, theme and pattern
 // ?rest=ms            shortens the wait before motion comes to rest
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { GraphBrain3D } from '../../src/components/graph/GraphBrain3D';
 import { GraphView3D } from '../../src/components/GraphView3D';
 import { GraphView } from '../../src/components/GraphView';
 import { RetrievalTraceOverlay } from '../../src/components/trace/RetrievalTraceOverlay';
 import { AMBIENT } from '../../src/lib/ambient';
+import type { BackdropScene } from '../../src/components/backdrop/scenes';
 import type { TraceGlow } from '../../src/services/traceGlow';
 import type { GraphLink, GraphNode } from '../../src/types';
 import '../../src/index.css';
@@ -43,17 +45,21 @@ interface Settings {
   trace: 'none' | 'running' | 'done';
   autoRotate: boolean;
   width: string;
+  scene: BackdropScene | 'none';
+  pureBlack: boolean;
 }
 
 function Fixture() {
   const [settings, setSettings] = useState<Settings>({
     count: Number(query.get('nodes')) || 60,
-    themeMode: 'dark',
+    themeMode: query.get('mode') === 'light' ? 'light' : 'dark',
     size: 1,
     nodeColor: '#38BDF8',
     trace: 'none',
     autoRotate: false,
     width: '100%',
+    scene: (query.get('scene') ?? 'none') as Settings['scene'],
+    pureBlack: query.get('mode') === 'black',
   });
   const [data, setData] = useState(() => ({ count: settings.count, graph: graph(settings.count) }));
   if (data.count !== settings.count) setData({ count: settings.count, graph: graph(settings.count) });
@@ -64,7 +70,15 @@ function Fixture() {
   const [project] = useState(() => (id: string) => projector.current?.(id) ?? null);
   Object.assign(window, { graphSet: (next: Partial<Settings>) => setSettings((old) => ({ ...old, ...next })) });
 
+  const backdrop = useMemo(
+    () => settings.scene === 'none' ? null : {
+      scene: settings.scene, dark: settings.themeMode === 'dark', pureBlack: settings.pureBlack, accent: '#38BDF8',
+    },
+    [settings.scene, settings.themeMode, settings.pureBlack],
+  );
   const common = {
+    backdrop,
+    darkVariant: settings.pureBlack ? 'pure-black' as const : 'default' as const,
     graphData: data.graph,
     activeNote: null,
     onSelectNoteByTitle: () => {},
@@ -72,7 +86,7 @@ function Fixture() {
     nodeColor: settings.nodeColor,
     traceRunning: settings.trace === 'running',
     autoRotateOnLoad: settings.autoRotate,
-    backgroundPattern: 'solid' as const,
+    backgroundPattern: (query.get('pattern') ?? 'solid') as 'solid' | 'grid' | 'mesh',
   };
   return (
     <div style={{ width: settings.width, height: '100%', display: 'flex' }}>

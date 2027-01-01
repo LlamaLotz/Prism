@@ -8,6 +8,7 @@ import { activeSharedChat, sharedStudy, study, type Collection } from './service
 import { ModelServiceRecovery } from './components/ModelServiceRecovery';
 import { TraceProvider } from './components/trace/TraceProvider';
 import { traceRuntime } from './services/traceRuntime';
+import { resolveGraphBackdrop } from './components/backdrop/scenes';
 import { AgentHud } from './components/AgentHud';
 import { appController } from './services/appController';
 import {
@@ -6719,6 +6720,7 @@ export default function App() {
               labelQuality={settings.appearance.labelQuality}
               nodeColor={settings.appearance.graphNodeColor}
               accentColor={settings.appearance.accentColor}
+              graphBackdrop={resolveGraphBackdrop(settings.appearance)}
               themeStyle={settings.appearance.themeStyle}
               themeMode={settings.appearance.themeMode}
               darkVariant={settings.appearance.darkVariant ?? 'default'}

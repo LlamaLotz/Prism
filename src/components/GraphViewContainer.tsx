@@ -12,6 +12,7 @@ import { GraphView3D, setGraphPalette as setPalette3D } from './GraphView3D';
 import { GraphBrain3D, type BrainDisplay } from './graph/GraphBrain3D';
 import { GraphStatus } from './graph/GraphStatus';
 import { RetrievalTraceOverlay } from './trace/RetrievalTraceOverlay';
+import type { BackdropLook, BackdropScene } from './backdrop/scenes';
 import { buildTraceGlow, type TraceGlow } from '../services/traceGlow';
 import { useTrace } from './trace/TraceProvider';
 import { GraphNode, GraphLink, NoteFile, GraphNeighborhoodPayload, tauriAPI } from '../types';
@@ -76,6 +77,8 @@ interface GraphViewContainerProps {
   nodeColor: string;
   /** App-wide accent color; Brain Graph notes/links follow it unless graphNodeColor is customized. */
   accentColor?: string;
+  /** Scene drawn behind the graph, or null for none. */
+  graphBackdrop?: BackdropScene | null;
   themeStyle: ThemeStyle;
   themeMode: ThemeMode;
   /** Dark-only palette variant (Default Dark / Pure Black) for the 3D brain. */
@@ -274,6 +277,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   labelQuality = 'high',
   nodeColor = '#38BDF8',
   accentColor = '#38BDF8',
+  graphBackdrop = null,
   themeStyle = 'industrial',
   themeMode = 'dark',
   darkVariant = 'default',
@@ -463,6 +467,13 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
       unlisten?.();
     };
   }, [showTopics, graphData, highScale]);
+
+  const backdrop = useMemo<BackdropLook | null>(
+    () => graphBackdrop
+      ? { scene: graphBackdrop, dark: themeMode === 'dark', pureBlack: themeMode === 'dark' && darkVariant === 'pure-black', accent: accentColor }
+      : null,
+    [graphBackdrop, themeMode, darkVariant, accentColor],
+  );
 
   const EMPTY_GRAPH_DATA = useMemo<{ nodes: GraphNode[]; links: GraphLink[] }>(
     () => ({ nodes: [], links: [] }),
@@ -861,6 +872,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           traceGlow={traceGlow}
           traceRunning={trace.active && !trace.done}
           traceProjectorRef={traceProjectorRef}
+          backdrop={backdrop}
           highScaleInfo={highScaleInfo}
           buildNodeContextMenu={buildNodeMenu}
           buildEmptyContextMenu={buildEmptyMenu}
@@ -905,6 +917,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           buildNodeContextMenu={buildNodeMenu}
           buildEmptyContextMenu={buildEmptyMenu}
           brainDisplay={brainDisplay}
+          backdrop={backdrop}
           brainNodeSize={clampBrainNodeSize(brainNodeSize)}
           bioluminescence={graphBioluminescence}
           binary={binaryBrainActive ? {
@@ -947,6 +960,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           buildNodeContextMenu={buildNodeMenu}
           buildEmptyContextMenu={buildEmptyMenu}
           onSwitchToBrain3D={switchToBrain3D}
+          backdrop={backdrop}
         />
       )}
       {/* Persistent live region: hover previews stay silent, while pinning or

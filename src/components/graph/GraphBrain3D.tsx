@@ -40,6 +40,8 @@ import { BRAIN_BUFFER_SLICE_NODES, runSlicedUpload, type SlicedUpload } from './
 import { BRAIN_BINARY_NOTE_THRESHOLD, BRAIN_WORKER_THRESHOLD } from '../../utils/graphScale';
 import { clampBrainNodeSize } from '../../defaultSettings';
 import { registerAmbient, type AmbientHandle } from '../../lib/ambient';
+import type { BackdropLook } from '../backdrop/scenes';
+import { GraphBackdrop3D } from './graphBackdrop3d';
 
 export type BrainDisplay = 'living' | 'nodes';
 
@@ -77,6 +79,8 @@ export interface GraphBrain3DProps {
   traceGlow?: TraceGlow | null;
   /** An AI trace is still arriving: it keeps the picture moving until it ends. */
   traceRunning?: boolean;
+  /** Scene behind the graph; null or absent draws nothing. */
+  backdrop?: BackdropLook | null;
   /** Brain render mode: living particle neurons or explicit note-node spheres. */
   brainDisplay?: BrainDisplay;
   /** Node/link size multiplier (0.35..2.5, default 1). Scales nodes, ribbons, pulses. */
@@ -663,6 +667,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   focusOverlay,
   traceGlow,
   traceRunning = false,
+  backdrop = null,
   brainDisplay = 'living',
   brainNodeSize = 1,
   buildNodeContextMenu,
@@ -769,6 +774,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   const ambientRef = useRef<AmbientHandle | null>(null);
   /** Anything that changes the picture outside a frame asks for one here. */
   const invalidate = useCallback(() => ambientRef.current?.invalidate(), []);
+  const backdropRef = useRef<GraphBackdrop3D | null>(null);
   const traceRunningRef = useRef(traceRunning);
   traceRunningRef.current = traceRunning;
 
@@ -1125,7 +1131,12 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       console.warn('[brain] HDR bloom unavailable; rendering directly.', error);
     }
 
+    const sky = new GraphBackdrop3D(invalidate);
+    backdropRef.current = sky;
+    scene.add(sky.group);
+
     const applySize = (width: number, height: number) => {
+      sky.setSize(width, height);
       const w = Math.max(1, Math.round(width));
       const h = Math.max(1, Math.round(height));
       renderer.setSize(w, h, false);
@@ -1615,6 +1626,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         }
       }
 
+      sky.update(shaderTimeRef.current, camera);
+
       const activeComposer = composerRef.current;
       if (
         darkModeRef.current &&
@@ -1662,6 +1675,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     return () => {
       ambientRef.current?.dispose();
       ambientRef.current = null;
+      sky.dispose();
+      backdropRef.current = null;
       window.removeEventListener('focus', invalidate);
       controls.removeEventListener('change', invalidate);
       canvas.removeEventListener('pointerup', invalidate);
@@ -1706,6 +1721,11 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       renderer.dispose();
     };
   }, [applyInstanceAt, projectPlacementIndex, invalidate]);
+
+  useEffect(() => {
+    backdropRef.current?.setLook(backdrop);
+    invalidate();
+  }, [backdrop, webglFailed, invalidate]);
 
   // ── Content build: dormant cortex + living neurons / instanced note spheres ─
   useEffect(() => {
@@ -2680,6 +2700,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       <div
         ref={containerRef}
         data-brain-graph
+        data-graph-backdrop={backdrop?.scene ?? 'none'}
         data-brain-node-count={placement.count}
         data-brain-source={isBinary ? 'binary' : 'graph'}
         data-brain-display={brainDisplay}
