@@ -186,7 +186,9 @@ test.describe('rendered contrast', () => {
       const shared = page.locator('.study-assistant');
       await expect(shared).toBeVisible({ timeout: 45000 });
       const failures: Failure[] = await audit(page);
-      const collapse = page.getByTitle('Collapse sidebar', { exact: true });
+      // Glisse briefly appends an inert, aria-hidden copy of a control inside
+      // it while it readies a press. Target the real button only.
+      const collapse = page.locator('button[title="Collapse sidebar"]:not([inert])');
       await collapse.hover();
       failures.push(...(await audit(page)));
       await collapse.focus();
@@ -197,9 +199,10 @@ test.describe('rendered contrast', () => {
       failures.push(...(await audit(page)));
       await page.keyboard.press('Escape');
       await collapse.click();
-      await expect(page.getByTitle('Expand sidebar', { exact: true })).toBeVisible();
+      const expand = page.locator('button[title="Expand sidebar"]:not([inert])');
+      await expect(expand).toBeVisible();
       failures.push(...(await audit(page)));
-      await page.getByTitle('Expand sidebar', { exact: true }).click();
+      await expand.click();
       await expect(collapse).toBeFocused();
       await expect(page.locator('.sidebar-layout')).not.toHaveAttribute('data-animate', 'true');
       await page.locator('.sidebar-layout').evaluate(async element => {
