@@ -101,7 +101,8 @@ import { sidebarLayout, savedPanelWidth } from './utils/sidebarLayout';
 import './components/sidebar-panels.css';
 import { ContextMenu } from './components/ContextMenu';
 import { useDialog } from './components/DialogProvider';
-import { TitleBar } from './components/TitleBar';
+import { TitleBar as TitleBarView } from './components/TitleBar';
+import { withStableHandlers } from './components/stableHandlers';
 import { MaterialSurface } from './components/MaterialSurface';
 import { createErrorDetails, createRawErrorDetails, errorDialogMessage } from './utils/errors';
 
@@ -407,6 +408,9 @@ function deepMergeSettings<T>(defaults: T, overrides: Partial<T>): T {
   }
   return out;
 }
+
+// Renders only when what it shows changes, not with every App render.
+const TitleBar = withStableHandlers(TitleBarView);
 
 /** The agent acts on a view as soon as it has opened it, so load its code first. */
 async function loadViewsFor(target: string): Promise<void> {
@@ -1286,7 +1290,8 @@ export default function App() {
   };
   const [notebookVisited, setNotebookVisited] = useState(false);
   const [studyUnsavedPaths,setStudyUnsavedPaths]=useState<string[]>([]);
-  useEffect(()=>{const changed=(event:Event)=>{const {path,dirty}=(event as CustomEvent<{path:string;dirty:boolean}>).detail;if(dirty)unsavedPathsRef.current.add(path);else unsavedPathsRef.current.delete(path);setStudyUnsavedPaths(paths=>dirty?[...new Set([...paths,path])]:paths.filter(p=>p!==path));};window.addEventListener('study-note-dirty',changed);return()=>window.removeEventListener('study-note-dirty',changed);},[]);
+  useEffect(()=>{const changed=(event:Event)=>{const {path,dirty}=(event as CustomEvent<{path:string;dirty:boolean}>).detail;if(dirty)unsavedPathsRef.current.add(path);else unsavedPathsRef.current.delete(path);// The same list while nothing changes: this is sent with every keystroke.
+    setStudyUnsavedPaths(paths=>paths.includes(path)===dirty?paths:dirty?[...paths,path]:paths.filter(p=>p!==path));};window.addEventListener('study-note-dirty',changed);return()=>window.removeEventListener('study-note-dirty',changed);},[]);
 
   useEffect(() => { if (layout === 'notebook') setNotebookVisited(true); }, [layout]);
   const [aiExpanded,setAiExpanded]=useState(false);

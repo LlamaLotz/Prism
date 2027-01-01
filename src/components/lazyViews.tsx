@@ -4,6 +4,7 @@
 import type { ComponentProps } from 'react';
 import { lazyView } from './lazyView';
 import { preload3D } from './graph/lazy3D';
+import { withStableHandlers } from './stableHandlers';
 
 const pane = <div className="flex-1 min-w-0 min-h-0 h-full w-full" aria-busy="true" />;
 
@@ -23,7 +24,7 @@ export const TopicsView = lazyView(async () => (await import('./TopicsView')).To
 });
 
 export const StudyWorkspace = lazyView(
-  async () => (await import('./study/StudyWorkspace')).StudyWorkspace,
+  async () => withStableHandlers((await import('./study/StudyWorkspace')).StudyWorkspace),
   { title: 'Notebook encountered an error', fallback: pane },
 );
 
