@@ -1,5 +1,6 @@
 use super::super::artifacts::Artifact;
 use super::super::podcast_tts;
+use super::option_letter;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -20,10 +21,6 @@ fn md_cell(text: &str) -> String {
         .replace('\r', "\n")
         .replace('\n', "<br>")
         .replace('|', "\\|")
-}
-
-fn option_letter(index: usize) -> char {
-    (b'A' + (index % 26) as u8) as char
 }
 
 fn render_table(a: &Artifact) -> Result<String, String> {

@@ -3,12 +3,11 @@ import { tauriAPI, type OmniRouteConfig, type ResearchDepth } from '../../types'
 import { useContextMenu, type ContextMenuEntry } from '../../services/contextMenuBus';
 import { copyText } from '../../utils/clipboard';
 import { AgentReview } from './AgentReview';
-import { ChatMarkdown } from './ChatMarkdown';
+import { ChatMarkdown, CopyButton, UserMarkdown } from './ChatMarkdown';
 import { exportCitations } from '../../services/citationLookup';
 import { useDialog } from '../DialogProvider';
-import { useEffect, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import { knowledge, type ChatLibrarySession } from '../../services/knowledge';
+import { memo, useEffect, useRef, useState, type RefObject } from 'react';
+import { knowledge, type ChatLibraryMessage, type ChatLibrarySession } from '../../services/knowledge';
 import { isErrorNotice, sharedStudy, study, useSharedStudy, type Collection } from '../../services/study';
 import type { ModelPickerOption } from '../ui/ModelPicker';
 import { PromptBar } from '../ui/PromptBar';
@@ -41,6 +40,36 @@ const messageNotice = (role: string, metadata?: string | null) => {
     return '';
   }
 };
+
+// A long conversation is drawn from its newest messages; older ones on request.
+const PAGE = 100;
+
+interface TurnActions { save: (content: string) => void; retry: (messageId: string) => void }
+
+// Memoized: a streaming answer must not redraw the messages above it.
+const ChatTurn = memo(function ChatTurn({ message: m, vaultPath, last, actions }: { message: ChatLibraryMessage; vaultPath: string; last: boolean; actions: RefObject<TurnActions> }) {
+ const excerpt = messageNotice(m.role, m.metadata);
+ const note = excerpt && <small className="study-message-excerpt">{excerpt}</small>;
+ const own = m.role === 'user';
+ const row = <div className="study-message-actions" role="group" aria-label="Message actions" data-last={last || undefined}>
+  <CopyButton label="Copy message" text={() => exportCitations(vaultPath, m.content)} />
+  {!own && <button type="button" aria-label="Save as note" title="Save as note" disabled={!m.content.trim()} onClick={() => actions.current.save(m.content)}><FileText size={14} aria-hidden="true" /></button>}
+  {!own && <button type="button" aria-label="Retry response" title="Retry response" onClick={() => actions.current.retry(m.id)}><RotateCcw size={14} aria-hidden="true" /></button>}
+ </div>;
+ if (own) return <MessageScrollerItem messageId={m.id} data-chat-message-id={m.id} scrollAnchor animated data-role="user">
+  <Message align="end"><MessageContent><Bubble variant="secondary"><BubbleContent><UserMarkdown content={m.content} />{note}</BubbleContent></Bubble>{row}</MessageContent></Message>
+ </MessageScrollerItem>;
+ return <MessageScrollerItem messageId={m.id} data-chat-message-id={m.id} data-role="assistant">
+  <Message align="start">
+   <MessageAvatar><Sparkles size={15} filled /></MessageAvatar>
+   <MessageContent>
+    <span className="message__author">Prism</span>
+    <Bubble variant="ghost"><BubbleContent><ChatMarkdown vaultPath={vaultPath} content={m.content} />{note}</BubbleContent></Bubble>
+    {row}
+   </MessageContent>
+  </Message>
+ </MessageScrollerItem>;
+});
 
 export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigChange,config,modelPicker,onVaultChanged,onSources,onViewTraceInGraph}:{vaultPath:string;collectionId?:string|null;onOpenSettings?:()=>void;onConfigChange?:(patch:Partial<OmniRouteConfig>)=>void|Promise<unknown>;config:OmniRouteConfig;modelPicker?:ChatModelPicker;onVaultChanged?:()=>void;onSources?:()=>void;onViewTraceInGraph?:()=>void}){
  const dialogs=useDialog();const trace=useTrace();const [draftAgent,setDraftAgent]=useState(true);const sending=useRef(false);
@@ -133,7 +162,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
  const onboardingInEmpty=showOnboarding&&emptyConversation;
  const newChat=()=>{setNoticeOpen(false);void run(async()=>{setDraftProvider(null);setDraftAgent(true);await createChat();});};
  const resendMessage=(content:string)=>{
-  if(!content.trim()||!id)return;
+  if(!content.trim()||!id||shared.running[id])return;
   void ((agent)
    ?sharedStudy.sendAgent(vaultPath,id,content,config,provider,false,{webEnabled,readOnly:false})
    :sharedStudy.send(vaultPath,id,content,provider,{webEnabled}));
@@ -142,22 +171,35 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
   const content=await exportCitations(vaultPath,answer);
   const firstLine=content.split('\n').map(line=>line.trim()).find(Boolean)??'Saved message';
   const title=firstLine.replace(/^#+\s*/,'').replace(/[<>:"/\\|?*\u0000-\u001f]/g,'').replace(/[. ]+$/g,'').trim().slice(0,60)||'Saved message';
-  const relativePath=`${title}.md`;
   try{
-   const result=await tauriAPI.createFile({vaultPath,relativePath,content});
-   if(!result.success)throw new Error(result.error||'Could not save note');
-   toast.success(`Saved “${title}” to the vault.`,{key:'chat-save-note'});
+   // An existing note is never written over: the next free name is used.
+   for(let n=1;;n++){
+    const name=n===1?title:`${title} ${n}`;
+    const result=await tauriAPI.createFile({vaultPath,relativePath:`${name}.md`,content});
+    if(!result.success){if(n<200&&/already exists/i.test(result.error??''))continue;throw new Error(result.error||'Could not save note');}
+    const path=result.fullPath??`${name}.md`;
+    toast.success(`Saved “${name}” to the vault.`,{key:'chat-save-note',durationMs:10000,action:{label:'Open',onClick:()=>{window.dispatchEvent(new CustomEvent('prism-open-citation',{detail:{path}}));}}});
+    break;
+   }
    onVaultChanged?.();
   }catch(e){
    toast.error(String((e as Error)?.message??e),{key:'chat-error',title:'Save failed'});
   }
  };
+ const messages=detail?.messages??[];
+ const retryMessage=(messageId:string)=>{const index=messages.findIndex(message=>message.id===messageId);resendMessage(messages.slice(0,Math.max(0,index)).filter(entry=>entry.role==='user').at(-1)?.content??retryText);};
+ const turnActions=useRef<TurnActions>(null!);turnActions.current={save:content=>{void saveMessageAsNote(content);},retry:retryMessage};
+ const lastAnswer=[...messages].reverse().find(message=>message.role!=='user')?.id;
+ // Counted once per conversation, so new messages do not push old ones off the top.
+ const shown=useRef({id:'',hidden:0});const [,setShownRevision]=useState(0);
+ if(detail&&id&&shown.current.id!==id)shown.current={id,hidden:Math.max(0,messages.length-PAGE)};
+ const hidden=id&&shown.current.id===id?Math.min(shown.current.hidden,messages.length):0;
+ const showEarlier=()=>{shown.current={id:shown.current.id,hidden:Math.max(0,hidden-PAGE)};setShownRevision(value=>value+1);};
  useContextMenu('assistant',(event,target)=>{
   if(!target)return null;
   const bubble=target.closest?.('[data-chat-message-id]') as HTMLElement|null;
   if(bubble){
    const messageId=bubble.getAttribute('data-chat-message-id')||'';
-   const messages=detail?.messages??[];
    const index=messages.findIndex(message=>message.id===messageId);
    const message=index>=0?messages[index]:undefined;
    const isStreaming=!message&&messageId===`stream-${id??''}`;
@@ -169,10 +211,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
     {kind:'item',id:'save-as-note',label:'Save as New Note',icon:FileText,disabled:!content.trim(),onSelect:()=>{void saveMessageAsNote(content);}},
    ];
    if(role==='assistant'){
-    items.push({kind:'item',id:'retry-response',label:'Retry Response',icon:RotateCcw,onSelect:()=>{
-     const previous=messages.slice(0,Math.max(0,index)).filter(entry=>entry.role==='user').at(-1)?.content??retryText;
-     resendMessage(previous);
-    }});
+    items.push({kind:'item',id:'retry-response',label:'Retry Response',icon:RotateCcw,onSelect:()=>retryMessage(messageId)});
    }
    items.push(
     {kind:'separator',id:'sep-message'},
@@ -216,37 +255,8 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
     <MessageScrollerViewport aria-label="Conversation">
      <MessageScrollerContent streaming={running}>
       {emptyConversation&&!showOnboarding&&<ChatEmpty title="Ask your sources" description="Answers grounded in your notes." />}
-      {detail?.messages.map(m=>{
-       const excerpt=messageNotice(m.role,m.metadata);
-       if(m.role==='user'){
-        return <MessageScrollerItem key={m.id} messageId={m.id} data-chat-message-id={m.id} scrollAnchor animated data-role="user">
-         <Message align="end">
-          <MessageContent>
-           <Bubble variant="secondary">
-            <BubbleContent>
-             <ReactMarkdown>{m.content}</ReactMarkdown>
-             {excerpt&&<small className="study-message-excerpt">{excerpt}</small>}
-            </BubbleContent>
-           </Bubble>
-          </MessageContent>
-         </Message>
-        </MessageScrollerItem>;
-       }
-       return <MessageScrollerItem key={m.id} messageId={m.id} data-chat-message-id={m.id} data-role="assistant">
-        <Message align="start">
-         <MessageAvatar><Sparkles size={15} filled /></MessageAvatar>
-         <MessageContent>
-          <span className="message__author">Prism</span>
-          <Bubble variant="ghost">
-           <BubbleContent>
-            <ChatMarkdown vaultPath={vaultPath} content={m.content}/>
-            {excerpt&&<small className="study-message-excerpt">{excerpt}</small>}
-           </BubbleContent>
-          </Bubble>
-         </MessageContent>
-        </Message>
-       </MessageScrollerItem>;
-      })}
+      {hidden>0&&<div className="study-chat-earlier"><button type="button" onClick={showEarlier}>Show earlier messages</button></div>}
+      {messages.slice(hidden).map(m=><ChatTurn key={m.id} message={m} vaultPath={vaultPath} last={m.id===lastAnswer} actions={turnActions}/>)}
       {running&&<MessageScrollerItem key={`stream-${id}`} messageId={`stream-${id}`} data-chat-message-id={`stream-${id}`} data-role="assistant">
        <Message align="start">
         <MessageAvatar><Sparkles size={15} filled /></MessageAvatar>
@@ -257,6 +267,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
            {shared.drafts[id!]?<ChatMarkdown vaultPath={vaultPath} content={shared.drafts[id!]} streaming/>:<p className="study-thinking" role="status">Thinking…</p>}
           </BubbleContent>
          </Bubble>
+         <div className="study-message-actions" aria-hidden="true"/>
         </MessageContent>
        </Message>
       </MessageScrollerItem>}

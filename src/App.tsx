@@ -5,6 +5,7 @@ import { MoveNoteDialog } from './components/FolderPicker';
 import { relocateNote } from './services/editorRelocation';
 import { AssistantWorkspace, BatchImportReview, Editor, GraphViewContainer, IngestModal, SettingsPage, StudyWorkspace, TopicsView, preloadViewsWhenIdle } from './components/lazyViews';
 import { preload3D } from './components/graph/lazy3D';
+import { hasUnsavedMaterials } from './components/study/materialSession';
 import { activeSharedChat, sharedStudy, study, type Collection } from './services/study';
 import { ModelServiceRecovery } from './components/ModelServiceRecovery';
 import { TraceProvider } from './components/trace/TraceProvider';
@@ -5092,7 +5093,17 @@ export default function App() {
           const over = new AbortController();
           try {
             flush();
-            if (await Promise.race([settleSaves(), wait(10000).then(() => false)])) return;
+            if (await Promise.race([settleSaves(), wait(10000).then(() => false)])) {
+              if (!hasUnsavedMaterials()) return;
+              window.clearTimeout(saving);
+              toast.dismissKey('closing');
+              const anyway = await confirm(
+                'Edits to study materials are not saved. Closing Prism discards them.',
+                { title: 'Not saved', confirmLabel: 'Close anyway', cancelLabel: 'Keep Prism open', danger: true, urgent: true },
+              );
+              if (!anyway) event.preventDefault();
+              return;
+            }
             window.clearTimeout(saving);
             toast.dismissKey('closing');
             const landed = onDisk(over.signal).then(() => 'close');
