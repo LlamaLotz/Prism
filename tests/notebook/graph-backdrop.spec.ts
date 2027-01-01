@@ -8,11 +8,11 @@ const SCENES = ['prism', 'solar-system', 'stars', 'clouds'] as const;
 const set = (page: Page, settings: Record<string, unknown>) =>
   page.evaluate((next) => (window as any).graphSet(next), settings);
 const frames = (page: Page) => page.evaluate(() => ((window as any).__prismAmbient?.frames ?? 0) as number);
-const atRest = (page: Page) => expect.poll(async () => {
+const atRest = (page: Page, timeout = 90000) => expect.poll(async () => {
   const before = await frames(page);
   await page.waitForTimeout(1000);
   return (await frames(page)) - before;
-}, { timeout: 90000, intervals: [100] }).toBe(0);
+}, { timeout, intervals: [100] }).toBe(0);
 
 const canvas = (page: Page) => page.locator('[data-region="graph"] .graph-canvas');
 
@@ -69,7 +69,7 @@ for (const mode of ['dark', 'light', 'black'] as const) {
   });
 }
 
-for (const view of ['2d', '3d', 'brain']) {
+for (const view of ['2d', 'brain']) {
   test(`${view}: 'none' is today's picture, and a scene drifts then rests`, async ({ page }) => {
     test.setTimeout(240000);
     await open(page, view, '&nodes=20');
@@ -89,6 +89,21 @@ for (const view of ['2d', '3d', 'brain']) {
     await atRest(page);
   });
 }
+
+test('3d: the backdrop never draws by itself', async ({ page }) => {
+  test.setTimeout(240000);
+  // Anything that drifts would keep going for ten minutes here.
+  await page.goto(`${url}?view=3d&rest=600000&nodes=20&scene=stars`);
+  await expect(canvas(page)).toBeVisible({ timeout: 45000 });
+  await expect.poll(() => frames(page), { timeout: 45000 }).toBeGreaterThan(0);
+  await atRest(page, 20000);
+  await page.mouse.move(5, 5);
+  await page.mouse.move(40, 40);
+  await atRest(page, 20000);
+  const before = await frames(page);
+  await page.waitForTimeout(2000);
+  expect(await frames(page)).toBe(before);
+});
 
 test('the 2D backdrop stays put while the graph zooms', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });

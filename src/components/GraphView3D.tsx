@@ -25,6 +25,7 @@ import {
 import { registerAmbient, type AmbientHandle } from '../lib/ambient';
 import type { BackdropLook } from './backdrop/scenes';
 import { backdropLight, GraphBackdrop3D } from './graph/graphBackdrop3d';
+import { GraphBatch } from './graph/graphBatch';
 
 interface GraphView3DProps {
   graphData: { nodes: GraphNode[]; links: GraphLink[] };
@@ -207,7 +208,13 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const engineRunningRef = useRef(false);
   const pointerHeldRef = useRef(false);
   /** Something changed: draw, and keep drawing for `ms` while it takes effect. */
-  const wake = useCallback((ms = 250) => {
+  /** Frames whose objects may have changed; others only move the camera. */
+  const changedUntilRef = useRef({ time: 0, frames: 0 });
+  const markChanged = useCallback((ms = 250) => {
+    changedUntilRef.current = { time: performance.now() + ms, frames: 3 };
+  }, []);
+  const wake = useCallback((ms = 250, changed = true) => {
+    if (changed) markChanged(ms);
     awakeUntilRef.current = Math.max(awakeUntilRef.current, performance.now() + ms);
     ambientRef.current?.invalidate();
   }, []);
@@ -424,6 +431,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const applyNodeVisualsRef = useRef<() => void>(() => {});
 
   const applyNodeVisuals = () => {
+    markChanged();
     const glowOn = bioluminescenceRef.current && themeModeRef.current === 'dark';
     const isGlass = isGlassRef.current;
     const colors = configuredColorsRef.current;
@@ -1046,6 +1054,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       detachLabel(node.id);
       disposeNodeMaterials(replaced.group);
     }
+    mesh.userData.batch = 'node';
     nodeMeshesRef.current.set(node.id, mesh);
 
     const group = new THREE.Group();
@@ -1066,6 +1075,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     const haloScale = r * (isHub ? 5.2 : 4.2);
     halo.scale.set(haloScale, haloScale, 1);
     halo.visible = bioluminescenceActive;
+    halo.userData.batch = 'halo';
     halo.userData.baseOpacity = haloBaseOpacity;
     halo.userData.baseScale = haloScale;
     nodeHalosRef.current.set(node.id, halo);
@@ -1275,6 +1285,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 
   const handleEngineStop = useCallback(() => {
     engineRunningRef.current = false;
+    markChanged();
     if (!pendingFrameRef.current) return;
     pendingFrameRef.current = false;
     updateBackground();
@@ -1690,10 +1701,11 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       wake();
     };
 
+    let batch: GraphBatch | null = null;
     let lastStep = 0;
     let lastTooltipAt = 0;
     let controls: any = null;
-    const onCameraChange = () => wake();
+    const onCameraChange = () => wake(250, false);
     /** Draws one frame of the force graph; true while it is still moving. */
     const drawFrame = (now: number, dt: number, energy: number) => {
       const g = graphRef.current;
@@ -1733,13 +1745,13 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       );
     };
 
-    const onPointerDown = () => { pointerHeldRef.current = true; wake(); };
+    const onPointerDown = () => { pointerHeldRef.current = true; wake(250, false); };
     const onPointerUp = () => {
       if (!pointerHeldRef.current) return;
       pointerHeldRef.current = false;
       wake();
     };
-    const onActivity = () => wake();
+    const onActivity = () => wake(250, false);
     el.addEventListener('pointerdown', onPointerDown, true);
     el.addEventListener('pointermove', onActivity, true);
     el.addEventListener('pointerleave', onActivity);
@@ -1767,11 +1779,31 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       if (disposed) return;
       capPixelRatio();
       graphRef.current?.pauseAnimation?.();
+      const scene: THREE.Scene | undefined = graphRef.current?.scene?.();
+      if (scene) {
+        batch = new GraphBatch();
+        scene.add(batch.group);
+        // World matrices and batches follow only frames where objects changed,
+        // so turning the camera costs neither.
+        scene.matrixWorldAutoUpdate = false;
+        scene.onBeforeRender = () => {
+          const changed = changedUntilRef.current;
+          if (!(
+            engineRunningRef.current || dragTuningRef.current || traceGlowRef.current ||
+            [visualRafRef, focusRafRef, tracePulseRef, labelRafRef].some((ref) => ref.current !== null) ||
+            changed.frames > 0 || performance.now() < changed.time
+          )) return;
+          changed.frames -= 1;
+          scene.updateMatrixWorld();
+          batch!.sync(scene);
+        };
+      }
       ambientRef.current = registerAmbient({
         frame: drawFrame,
         isVisible: graphVisible,
-        // Trace particles and the backdrop are what moves by itself.
-        drifts: () => !reduceMotionRef.current && (!!traceGlowRef.current?.links.size || !!backdropRef.current?.active),
+        // Trace particles are the only thing that moves by itself; the backdrop
+        // drifts only in frames drawn for another reason.
+        drifts: () => !reduceMotionRef.current && !!traceGlowRef.current?.links.size,
       });
       wake(1000);
     });
@@ -1779,6 +1811,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     return () => {
       disposed = true;
       if (raf) cancelAnimationFrame(raf);
+      batch?.dispose();
+      batch?.group.removeFromParent();
       ambientRef.current?.dispose();
       ambientRef.current = null;
       controls?.removeEventListener?.('change', onCameraChange);
