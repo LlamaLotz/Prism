@@ -1,365 +1,569 @@
-use rusqlite::{params, Connection};
-use serde::{Deserialize, Serialize};
+//! Version history of notes: the oldest original in `note_history_base`, one
+//! line patch per later version in `note_history_deltas`.
+//!
+//! Invariant: a patch lists every line of the version it stands for (the ` `
+//! and `+` lines), next to the lines that went away (`-`). A version is
+//! therefore rebuilt from its own patch alone, and removing other versions never
+//! damages it. Releases that apply the patches one after another read the same
+//! text, so the format and the tables must stay.
+//!
+//! Lines are `split('\n')`, which keeps a final newline (a last empty line) and
+//! the `\r` of CRLF. Patches written before that have no final newline.
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct NoteHistoryBase {
-    pub note_path: String,
-    pub original_content: String,
-    pub created_at: String,
-}
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct NoteHistoryDelta {
-    pub id: i64,
-    pub note_path: String,
-    pub delta_patch: String,
-    pub created_at: String,
-}
+/// Notes above this size get no versions: every version stores the whole note.
+pub const MAX_HISTORY_NOTE_BYTES: usize = 512 * 1024;
+/// Patches kept per note, in bytes, besides the oldest original.
+const MAX_NOTE_HISTORY_BYTES: u64 = 20 * 1024 * 1024;
+/// Versions of the last 24 hours that are all kept.
+const MAX_RECENT_VERSIONS: usize = 200;
+/// Changed lines the diff follows before it gives up and replaces the whole
+/// changed part. Bounds it to about 18 MB and a few milliseconds.
+const MAX_DIFF_STEPS: usize = 3000;
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct NoteVersionHistory {
-    pub base: NoteHistoryBase,
-    pub deltas: Vec<NoteHistoryDelta>,
-}
+const HOUR: i64 = 3600;
+const DAY: i64 = 24 * HOUR;
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct ReconstructedVersion {
-    pub note_path: String,
+#[derive(Serialize, Debug, Clone)]
+pub struct VersionInfo {
+    /// `None` is the oldest original.
     pub version_id: Option<i64>,
-    pub content: String,
     pub created_at: String,
+    pub added: usize,
+    pub removed: usize,
+    /// Size of the note in this version, in bytes.
+    pub size: usize,
 }
 
-enum DiffOp<'a> {
+#[derive(Serialize, Debug, Clone)]
+pub struct VersionText {
+    pub content: String,
+    /// Patch from the text it was compared with to this version.
+    pub changes: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Op<'a> {
     Equal(&'a str),
     Insert(&'a str),
     Delete(&'a str),
 }
 
-/// Myers O((N+M)·D) diff — near-linear for typical edits, versus the old
-/// O(N·M) LCS matrix that spiked CPU/memory to gigabytes on large notes.
-/// Produces the same line-based ops (` `, `+`, `-`) `apply_patch` consumes.
-fn myers_diff<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<DiffOp<'a>> {
-    let n = a.len() as i64;
-    let m = b.len() as i64;
-    let max = n + m;
-    let offset = max as usize;
-    // v[k] = furthest x on diagonal k; indexed from -max..=max via `offset`.
-    let mut v = vec![0i64; 2 * max as usize + 1];
-    // Snapshot of v before each D iteration, used to backtrack the edit path.
-    let mut trace: Vec<Vec<i64>> = Vec::new();
-    let mut found_d: i64 = -1;
-
-    'outer: for d in 0..=max {
-        trace.push(v.clone());
-        let mut k = -d;
-        while k <= d {
-            let mut x = if k == -d
-                || (k != d
-                    && v[(offset as i64 + k - 1) as usize] < v[(offset as i64 + k + 1) as usize])
-            {
-                v[(offset as i64 + k + 1) as usize]
-            } else {
-                v[(offset as i64 + k - 1) as usize] + 1
-            };
-            let mut y = x - k;
-            while x < n && y < m && a[x as usize] == b[y as usize] {
-                x += 1;
-                y += 1;
-            }
-            v[(offset as i64 + k) as usize] = x;
-            if x >= n && y >= m {
-                found_d = d;
-                break 'outer;
-            }
-            k += 2;
-        }
+fn split_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split('\n').collect()
     }
+}
 
-    // Backtrack from the end, emitting ops in reverse order.
-    let mut ops: Vec<DiffOp<'a>> = Vec::new();
-    let mut x = n;
-    let mut y = m;
-    for d in (0..=found_d).rev() {
-        let v = &trace[d as usize];
-        let k = x - y;
-        let prev_k = if k == -d
-            || (k != d && v[(offset as i64 + k - 1) as usize] < v[(offset as i64 + k + 1) as usize])
-        {
-            k + 1
-        } else {
-            k - 1
-        };
-        let prev_x = v[(offset as i64 + prev_k) as usize];
-        let prev_y = prev_x - prev_k;
-        while x > prev_x && y > prev_y {
-            ops.push(DiffOp::Equal(a[(x - 1) as usize]));
-            x -= 1;
-            y -= 1;
-        }
-        if d > 0 {
-            if x == prev_x {
-                ops.push(DiffOp::Insert(b[(y - 1) as usize]));
-            } else {
-                ops.push(DiffOp::Delete(a[(x - 1) as usize]));
+fn diff<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<Op<'a>> {
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (a_mid, b_mid) = (&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix]);
+    let mut ops: Vec<Op<'a>> = Vec::with_capacity(a.len() + b.len() - prefix - suffix);
+    ops.extend(a[..prefix].iter().map(|l| Op::Equal(l)));
+    let (mut old, mut new) = (a_mid.iter(), b_mid.iter());
+    for step in changed_steps(a_mid, b_mid).unwrap_or_default() {
+        ops.extend(match step {
+            Step::Keep => {
+                new.next();
+                old.next().map(|l| Op::Equal(l))
             }
-            x = prev_x;
-            y = prev_y;
-        }
+            Step::Delete => old.next().map(|l| Op::Delete(l)),
+            Step::Insert => new.next().map(|l| Op::Insert(l)),
+        });
     }
-    ops.reverse();
+    // Whatever no step covered is replaced as a whole.
+    ops.extend(old.map(|l| Op::Delete(l)));
+    ops.extend(new.map(|l| Op::Insert(l)));
+    ops.extend(a[a.len() - suffix..].iter().map(|l| Op::Equal(l)));
     ops
 }
 
-/// Generates a line-based diff patch string from old_text to new_text.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Keep,
+    Delete,
+    Insert,
+}
+
+/// The steps from `a` to `b`, or `None` when more than `MAX_DIFF_STEPS` lines
+/// changed.
+fn changed_steps(a: &[&str], b: &[&str]) -> Option<Vec<Step>> {
+    if a.is_empty() || b.is_empty() || a.len().abs_diff(b.len()) > MAX_DIFF_STEPS {
+        return None;
+    }
+    // Lines as numbers compare at once. Counting them shows a rewrite without
+    // running the diff, since each line one side has more of is a change.
+    let mut ids: HashMap<&str, u32> = HashMap::with_capacity(a.len().min(1 << 16));
+    let mut surplus: Vec<i32> = Vec::new();
+    let a: Vec<u32> = a
+        .iter()
+        .map(|line| {
+            let id = *ids.entry(line).or_insert_with(|| {
+                surplus.push(0);
+                surplus.len() as u32 - 1
+            });
+            surplus[id as usize] += 1;
+            id
+        })
+        .collect();
+    let mut unknown = 0;
+    let mut numbers = Vec::with_capacity(b.len());
+    for line in b {
+        match ids.get(line) {
+            Some(&id) => {
+                surplus[id as usize] -= 1;
+                numbers.push(id);
+            }
+            None => {
+                unknown += 1;
+                if unknown > MAX_DIFF_STEPS {
+                    return None;
+                }
+                numbers.push(u32::MAX);
+            }
+        }
+    }
+    let b = numbers;
+    if unknown + surplus.iter().map(|n| n.unsigned_abs() as usize).sum::<usize>() > MAX_DIFF_STEPS {
+        return None;
+    }
+    myers(&a, &b)
+}
+
+/// Myers' diff. Each round keeps only the diagonals it reached.
+fn myers(a: &[u32], b: &[u32]) -> Option<Vec<Step>> {
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    let max = (n + m).min(MAX_DIFF_STEPS as isize);
+    let offset = max + 1;
+    let mut v = vec![0u32; 2 * max as usize + 3];
+    // rows[d][(k + d) / 2] is the furthest x on diagonal k after d changes.
+    let mut rows: Vec<Vec<u32>> = Vec::new();
+    let found = 'search: {
+        for d in 0..=max {
+            let mut k = -d;
+            while k <= d {
+                let at = (offset + k) as usize;
+                let mut x = if k == -d || (k != d && v[at - 1] < v[at + 1]) {
+                    v[at + 1] as isize
+                } else {
+                    v[at - 1] as isize + 1
+                };
+                let mut y = x - k;
+                while x < n && y < m && a[x as usize] == b[y as usize] {
+                    x += 1;
+                    y += 1;
+                }
+                v[at] = x as u32;
+                if x >= n && y >= m {
+                    break 'search Some(d);
+                }
+                k += 2;
+            }
+            rows.push((-d..=d).step_by(2).map(|k| v[(offset + k) as usize]).collect());
+        }
+        None
+    }?;
+
+    let mut steps = Vec::new();
+    let (mut x, mut y) = (n, m);
+    for d in (1..=found).rev() {
+        let row = &rows[d as usize - 1];
+        let reached = |k: isize| row[((k + d - 1) / 2) as usize] as isize;
+        let k = x - y;
+        let down = k == -d || (k != d && reached(k - 1) < reached(k + 1));
+        let prev_k = if down { k + 1 } else { k - 1 };
+        let prev_x = reached(prev_k);
+        let edit_x = if down { prev_x } else { prev_x + 1 };
+        while x > edit_x {
+            x -= 1;
+            y -= 1;
+            steps.push(Step::Keep);
+        }
+        if down {
+            y -= 1;
+            steps.push(Step::Insert);
+        } else {
+            x -= 1;
+            steps.push(Step::Delete);
+        }
+    }
+    steps.extend(std::iter::repeat(Step::Keep).take(x as usize));
+    steps.reverse();
+    Some(steps)
+}
+
+/// The patch from `old_text` to `new_text`; empty when they are the same.
 pub fn generate_patch(old_text: &str, new_text: &str) -> String {
     if old_text == new_text {
         return String::new();
     }
-
-    let a: Vec<&str> = if old_text.is_empty() {
-        Vec::new()
-    } else {
-        old_text.lines().collect()
-    };
-    let b: Vec<&str> = if new_text.is_empty() {
-        Vec::new()
-    } else {
-        new_text.lines().collect()
-    };
-
-    let mut patch_ops = Vec::new();
-    for op in myers_diff(&a, &b) {
-        match op {
-            DiffOp::Equal(line) => patch_ops.push(format!(" {}", line)),
-            DiffOp::Insert(line) => patch_ops.push(format!("+{}", line)),
-            DiffOp::Delete(line) => patch_ops.push(format!("-{}", line)),
+    let (a, b) = (split_lines(old_text), split_lines(new_text));
+    let mut patch = String::with_capacity(old_text.len() + new_text.len() + a.len() + b.len());
+    for (index, op) in diff(&a, &b).into_iter().enumerate() {
+        let (mark, line) = match op {
+            Op::Equal(line) => (' ', line),
+            Op::Insert(line) => ('+', line),
+            Op::Delete(line) => ('-', line),
+        };
+        if index > 0 {
+            patch.push('\n');
         }
+        patch.push(mark);
+        patch.push_str(line);
     }
-    patch_ops.join("\n")
+    patch
 }
 
-/// Applies a line-based diff patch string to old_text to produce reconstructed_text.
-pub fn apply_patch(old_text: &str, patch: &str) -> Result<String, String> {
-    if patch.trim().is_empty() {
-        return Ok(old_text.to_string());
-    }
-
-    let mut old_lines = if old_text.is_empty() {
-        Vec::new()
-    } else {
-        old_text.lines().collect::<Vec<&str>>()
-    };
-    old_lines.reverse(); // Use as stack
-
-    let mut new_lines = Vec::new();
-
-    for line in patch.lines() {
-        if line.is_empty() {
-            continue;
-        }
-        let (prefix, val) = line.split_at(1);
-        match prefix {
-            " " => {
-                if let Some(old_val) = old_lines.pop() {
-                    if old_val != val {
-                        // Context mismatch - fallback to best effort or return error
-                        new_lines.push(val);
-                    } else {
-                        new_lines.push(old_val);
-                    }
-                } else {
-                    new_lines.push(val);
-                }
-            }
-            "+" => {
-                new_lines.push(val);
-            }
-            "-" => {
-                if let Some(old_val) = old_lines.pop() {
-                    if old_val != val {
-                        // Skip if mismatched, best effort
-                    }
-                }
-            }
-            _ => {
-                return Err(format!("Invalid patch operation line: {}", line));
-            }
-        }
-    }
-
-    Ok(new_lines.join("\n"))
+/// The lines of the version a patch stands for.
+fn patch_lines(patch: &str) -> impl Iterator<Item = &str> {
+    patch
+        .split('\n')
+        .filter(|line| line.starts_with(' ') || line.starts_with('+'))
+        .map(|line| &line[1..])
 }
 
-/// Records a new version snapshot for note_path in SQLite.
-/// If base history does not exist, creates the base record.
-/// Otherwise, reconstructs latest version, computes delta patch, and inserts a delta record if changed.
-/// Notes above this size skip version history entirely. Version snapshots of
-/// multi-MB imported/OCR notes (huge base rows + a diff per save) burn CPU and
-/// disk for little value — the Format button and autosave would otherwise diff
-/// megabytes on every pause.
-pub const MAX_HISTORY_NOTE_CHARS: usize = 512 * 1024;
+fn patch_text(patch: &str) -> String {
+    let mut text = String::with_capacity(patch.len());
+    for (index, line) in patch_lines(patch).enumerate() {
+        if index > 0 {
+            text.push('\n');
+        }
+        text.push_str(line);
+    }
+    text
+}
 
+/// Runs `work` in a transaction of its own, or in a savepoint when the caller
+/// already has one open.
+fn atomically<T>(
+    conn: &Connection,
+    work: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let (begin, commit, rollback) = if conn.is_autocommit() {
+        ("BEGIN IMMEDIATE", "COMMIT", "ROLLBACK")
+    } else {
+        (
+            "SAVEPOINT note_history",
+            "RELEASE note_history",
+            "ROLLBACK TO note_history; RELEASE note_history",
+        )
+    };
+    conn.execute_batch(begin).map_err(|e| e.to_string())?;
+    let result = work().and_then(|value| {
+        conn.execute_batch(commit).map_err(|e| e.to_string())?;
+        Ok(value)
+    });
+    if result.is_err() {
+        let _ = conn.execute_batch(rollback);
+    }
+    result
+}
+
+fn base_text(conn: &Connection, note_path: &str) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT original_content FROM note_history_base WHERE note_path = ?1",
+        params![note_path],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+fn delta_patch(conn: &Connection, note_path: &str, id: i64) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT delta_patch FROM note_history_deltas WHERE note_path = ?1 AND id = ?2",
+        params![note_path, id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+fn now_seconds(conn: &Connection) -> Result<i64, String> {
+    conn.query_row("SELECT CAST(strftime('%s','now') AS INTEGER)", [], |row| row.get(0))
+        .map_err(|e| e.to_string())
+}
+
+/// Saves `content` as a new version of the note unless it is the newest one
+/// already. The first text seen becomes the oldest original. Returns the id of
+/// a new delta.
 pub fn record_note_version(
     conn: &Connection,
     note_path: &str,
     content: &str,
 ) -> Result<Option<i64>, String> {
-    // Oversized notes: skip history (see MAX_HISTORY_NOTE_CHARS).
-    if content.len() > MAX_HISTORY_NOTE_CHARS {
+    if content.len() > MAX_HISTORY_NOTE_BYTES {
         return Ok(None);
     }
-
-    // Check if base exists
-    let mut stmt = conn
-        .prepare("SELECT original_content FROM note_history_base WHERE note_path = ?1")
-        .map_err(|e| e.to_string())?;
-
-    let base_exists = stmt.exists(params![note_path]).map_err(|e| e.to_string())?;
-
-    if !base_exists {
-        conn.execute(
-            "INSERT INTO note_history_base (note_path, original_content) VALUES (?1, ?2)",
-            params![note_path, content],
-        )
-        .map_err(|e| e.to_string())?;
-        return Ok(None);
-    }
-
-    // Base exists: reconstruct latest content
-    let latest_content = reconstruct_note_version(conn, note_path, None)?;
-
-    if latest_content == content {
-        // No changes
-        return Ok(None);
-    }
-
-    let patch = generate_patch(&latest_content, content);
-    if patch.is_empty() {
-        return Ok(None);
-    }
-
-    conn.execute(
-        "INSERT INTO note_history_deltas (note_path, delta_patch) VALUES (?1, ?2)",
-        params![note_path, patch],
-    )
-    .map_err(|e| e.to_string())?;
-
-    let delta_id = conn.last_insert_rowid();
-
-    // Space-optimized checkpoints: once a note accumulates more than 50
-    // patches, squash them into the base (reconstruct the current content and
-    // reset the delta chain). Keeps any reconstruction under a couple of ms.
-    let delta_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM note_history_deltas WHERE note_path = ?1",
-            params![note_path],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if delta_count > 50 {
-        if let Ok(latest) = reconstruct_note_version(conn, note_path, None) {
+    atomically(conn, || {
+        let Some(base) = base_text(conn, note_path)? else {
             conn.execute(
-                "UPDATE note_history_base SET original_content = ?1 WHERE note_path = ?2",
-                params![latest, note_path],
+                "INSERT INTO note_history_base (note_path, original_content) VALUES (?1, ?2)",
+                params![note_path, content],
             )
             .map_err(|e| e.to_string())?;
-            conn.execute(
-                "DELETE FROM note_history_deltas WHERE note_path = ?1",
+            return Ok(None);
+        };
+        let newest: Option<String> = conn
+            .query_row(
+                "SELECT delta_patch FROM note_history_deltas WHERE note_path = ?1 ORDER BY id DESC LIMIT 1",
                 params![note_path],
+                |row| row.get(0),
             )
+            .optional()
             .map_err(|e| e.to_string())?;
+        let latest = newest.map_or(base, |patch| patch_text(&patch));
+        if latest == content {
+            return Ok(None);
         }
-    }
-
-    Ok(Some(delta_id))
+        conn.execute(
+            "INSERT INTO note_history_deltas (note_path, delta_patch) VALUES (?1, ?2)",
+            params![note_path, generate_patch(&latest, content)],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = conn.last_insert_rowid();
+        thin_history(conn, note_path, now_seconds(conn)?, MAX_NOTE_HISTORY_BYTES)?;
+        Ok(Some(id))
+    })
 }
 
-/// Reconstructs the full content of a note at a given delta_id (or latest if target_delta_id is None).
+struct Row {
+    id: i64,
+    time: i64,
+    bytes: u64,
+}
+
+/// Keeps all versions of the last 24 hours (at most `MAX_RECENT_VERSIONS`),
+/// then the newest of each hour for a week, of each day for a year and of each
+/// week after that, and no more than `max_bytes` of patches. The original and
+/// the newest version always stay.
+fn thin_history(
+    conn: &Connection,
+    note_path: &str,
+    now: i64,
+    max_bytes: u64,
+) -> Result<(), String> {
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT id, COALESCE(CAST(strftime('%s', created_at) AS INTEGER), ?2), octet_length(delta_patch)
+             FROM note_history_deltas WHERE note_path = ?1 ORDER BY id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map(params![note_path, now], |row| {
+            Ok(Row { id: row.get(0)?, time: row.get(1)?, bytes: row.get::<_, i64>(2)? as u64 })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    let mut keep = vec![false; rows.len()];
+    let mut periods = HashSet::new();
+    let mut recent = 0;
+    for (index, row) in rows.iter().enumerate().rev() {
+        let age = now - row.time;
+        keep[index] = if age <= DAY && recent < MAX_RECENT_VERSIONS {
+            recent += 1;
+            true
+        } else {
+            let period = if age <= 7 * DAY {
+                (1, row.time.div_euclid(HOUR))
+            } else if age <= 365 * DAY {
+                (2, row.time.div_euclid(DAY))
+            } else {
+                (3, row.time.div_euclid(7 * DAY))
+            };
+            periods.insert(period) || index + 1 == rows.len()
+        };
+    }
+
+    let mut kept: Vec<usize> = (0..rows.len()).filter(|&i| keep[i]).collect();
+    let mut total: u64 = kept.iter().map(|&i| rows[i].bytes).sum();
+    if total > max_bytes {
+        let original: i64 = conn
+            .query_row(
+                "SELECT COALESCE(CAST(strftime('%s', created_at) AS INTEGER), ?2)
+                 FROM note_history_base WHERE note_path = ?1",
+                params![note_path, now],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        while total > max_bytes && kept.len() > 1 {
+            // The version whose removal leaves the smallest gap for its age.
+            let score = |at: usize| {
+                let before = if at == 0 { original } else { rows[kept[at - 1]].time };
+                let gap = rows[kept[at + 1]].time - before;
+                (gap.max(0) + 1) as f64 / ((now - rows[kept[at]].time).max(0) + 1) as f64
+            };
+            let at = (0..kept.len() - 1)
+                .min_by(|&x, &y| score(x).total_cmp(&score(y)))
+                .unwrap_or(0);
+            total -= rows[kept[at]].bytes;
+            keep[kept.remove(at)] = false;
+        }
+    }
+    if kept.len() == rows.len() {
+        return Ok(());
+    }
+
+    for (index, row) in rows.iter().enumerate() {
+        if !keep[index] {
+            conn.execute("DELETE FROM note_history_deltas WHERE id = ?1", params![row.id])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    // A version whose predecessor went is compared with the one before that, so
+    // that its line counts stay true.
+    for (position, &index) in kept.iter().enumerate() {
+        if index == 0 || keep[index - 1] {
+            continue;
+        }
+        let previous = position.checked_sub(1).map(|p| rows[kept[p]].id);
+        rebase(conn, note_path, rows[index].id, previous)?;
+    }
+    Ok(())
+}
+
+/// Rewrites the patch of version `id` to start from version `previous`, or from
+/// the original. A version that no longer differs is removed.
+fn rebase(
+    conn: &Connection,
+    note_path: &str,
+    id: i64,
+    previous: Option<i64>,
+) -> Result<(), String> {
+    let before = match previous {
+        Some(previous) => delta_patch(conn, note_path, previous)?.map(|p| patch_text(&p)),
+        None => base_text(conn, note_path)?,
+    };
+    let (Some(before), Some(patch)) = (before, delta_patch(conn, note_path, id)?) else {
+        return Ok(());
+    };
+    let rewritten = generate_patch(&before, &patch_text(&patch));
+    let result = if rewritten.is_empty() {
+        conn.execute("DELETE FROM note_history_deltas WHERE id = ?1", params![id])
+    } else {
+        conn.execute(
+            "UPDATE note_history_deltas SET delta_patch = ?1 WHERE id = ?2",
+            params![rewritten, id],
+        )
+    };
+    result.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// The text of a version: the newest for `None`, the original for `Some(0)`.
 pub fn reconstruct_note_version(
     conn: &Connection,
     note_path: &str,
-    target_delta_id: Option<i64>,
+    version_id: Option<i64>,
 ) -> Result<String, String> {
-    let mut stmt = conn
-        .prepare("SELECT original_content FROM note_history_base WHERE note_path = ?1")
-        .map_err(|e| e.to_string())?;
-
-    let mut rows = stmt
-        .query_map(params![note_path], |row| row.get::<_, String>(0))
-        .map_err(|e| e.to_string())?;
-
-    let mut current_content = match rows.next() {
-        Some(Ok(content)) => content,
-        _ => return Err(format!("No history base found for note: {}", note_path)),
+    let patch = match version_id {
+        Some(0) => None,
+        Some(id) => Some(
+            delta_patch(conn, note_path, id)?
+                .ok_or_else(|| "This version is no longer in the history.".to_string())?,
+        ),
+        None => conn
+            .query_row(
+                "SELECT delta_patch FROM note_history_deltas WHERE note_path = ?1 ORDER BY id DESC LIMIT 1",
+                params![note_path],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?,
     };
-
-    let sql = match target_delta_id {
-        Some(limit_id) => {
-            format!("SELECT delta_patch FROM note_history_deltas WHERE note_path = ?1 AND id <= {} ORDER BY id ASC", limit_id)
-        }
-        None => "SELECT delta_patch FROM note_history_deltas WHERE note_path = ?1 ORDER BY id ASC"
-            .to_string(),
-    };
-
-    let mut delta_stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let delta_rows = delta_stmt
-        .query_map(params![note_path], |row| row.get::<_, String>(0))
-        .map_err(|e| e.to_string())?;
-
-    for patch in delta_rows {
-        let p = patch.map_err(|e| e.to_string())?;
-        current_content = apply_patch(&current_content, &p)?;
+    match patch {
+        Some(patch) => Ok(patch_text(&patch)),
+        None => base_text(conn, note_path)?
+            .ok_or_else(|| format!("No history base found for note: {note_path}")),
     }
-
-    Ok(current_content)
 }
 
-/// Retrieves the version history details for a note.
-pub fn get_note_history(
+/// A version's text and, against `current`, what differs. Line endings are not
+/// counted as a difference there.
+pub fn version_text(
     conn: &Connection,
     note_path: &str,
-) -> Result<Option<NoteVersionHistory>, String> {
-    let mut stmt = conn
-        .prepare("SELECT note_path, original_content, created_at FROM note_history_base WHERE note_path = ?1")
-        .map_err(|e| e.to_string())?;
+    version_id: Option<i64>,
+    current: Option<&str>,
+) -> Result<VersionText, String> {
+    let content = reconstruct_note_version(conn, note_path, version_id)?;
+    let changes = current.map(|current| {
+        generate_patch(&current.replace("\r\n", "\n"), &content.replace("\r\n", "\n"))
+    });
+    Ok(VersionText { content, changes })
+}
 
-    let mut rows = stmt
-        .query_map(params![note_path], |row| {
-            Ok(NoteHistoryBase {
-                note_path: row.get(0)?,
-                original_content: row.get(1)?,
-                created_at: row.get(2)?,
-            })
-        })
-        .map_err(|e| e.to_string())?;
-
-    let base = match rows.next() {
-        Some(Ok(b)) => b,
-        _ => return Ok(None),
-    };
-
-    let mut delta_stmt = conn
-        .prepare("SELECT id, note_path, delta_patch, created_at FROM note_history_deltas WHERE note_path = ?1 ORDER BY id ASC")
-        .map_err(|e| e.to_string())?;
-
-    let delta_rows = delta_stmt
-        .query_map(params![note_path], |row| {
-            Ok(NoteHistoryDelta {
-                id: row.get(0)?,
-                note_path: row.get(1)?,
-                delta_patch: row.get(2)?,
-                created_at: row.get(3)?,
-            })
-        })
-        .map_err(|e| e.to_string())?;
-
-    let mut deltas = Vec::new();
-    for r in delta_rows {
-        deltas.push(r.map_err(|e| e.to_string())?);
+fn fingerprint<'a>(lines: impl Iterator<Item = &'a str>) -> (u64, usize) {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut size = 0;
+    for (index, line) in lines.enumerate() {
+        size += line.len() + usize::from(index > 0);
+        line.hash(&mut hasher);
     }
+    (hasher.finish(), size)
+}
 
-    Ok(Some(NoteVersionHistory { base, deltas }))
+/// The versions of a note, oldest first, without their text.
+pub fn list_versions(conn: &Connection, note_path: &str) -> Result<Vec<VersionInfo>, String> {
+    let base: Option<(String, String)> = conn
+        .query_row(
+            "SELECT original_content, created_at FROM note_history_base WHERE note_path = ?1",
+            params![note_path],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((original, created_at)) = base else {
+        return Ok(Vec::new());
+    };
+    let mut previous = fingerprint(split_lines(&original).into_iter());
+    let mut versions = vec![VersionInfo {
+        version_id: None,
+        created_at,
+        added: 0,
+        removed: 0,
+        size: original.len(),
+    }];
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT id, delta_patch, created_at FROM note_history_deltas WHERE note_path = ?1 ORDER BY id",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = statement.query(params![note_path]).map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let patch = row
+            .get_ref(1)
+            .map_err(|e| e.to_string())?
+            .as_str()
+            .map_err(|e| e.to_string())?;
+        let this = fingerprint(patch_lines(patch));
+        // Earlier releases stored unchanged notes again and again.
+        if this == previous {
+            continue;
+        }
+        previous = this;
+        versions.push(VersionInfo {
+            version_id: Some(row.get(0).map_err(|e| e.to_string())?),
+            created_at: row.get(2).map_err(|e| e.to_string())?,
+            added: patch.split('\n').filter(|l| l.starts_with('+')).count(),
+            removed: patch.split('\n').filter(|l| l.starts_with('-')).count(),
+            size: this.1,
+        });
+    }
+    Ok(versions)
 }
 
 /// Deletes version-history rows older than `retention_days` days (both the
@@ -372,268 +576,53 @@ pub fn purge_expired_history(conn: &Connection, retention_days: u64) -> Result<u
         return Ok(0);
     }
     let cutoff = format!("-{} days", retention_days);
-    let deltas = conn
-        .execute(
-            "DELETE FROM note_history_deltas
-             WHERE created_at < datetime('now', ?1)",
-            params![cutoff],
-        )
-        .map_err(|e| e.to_string())?;
-    // Purge base snapshots that are both older than the cutoff AND have no
-    // surviving deltas (a base is still the newest point of a live timeline,
-    // so we must not delete it just for being old while deltas remain).
-    let bases = conn
-        .execute(
-            "DELETE FROM note_history_base
-             WHERE created_at < datetime('now', ?1)
-               AND NOT EXISTS (
-                   SELECT 1 FROM note_history_deltas d
-                   WHERE d.note_path = note_history_base.note_path
-               )",
-            params![cutoff],
-        )
-        .map_err(|e| e.to_string())?;
-    Ok((deltas + bases) as usize)
-}
-
-/// Retrieves all reconstructed version snapshots for a note history timeline.
-pub fn get_all_reconstructed_versions(
-    conn: &Connection,
-    note_path: &str,
-) -> Result<Vec<ReconstructedVersion>, String> {
-    let history = match get_note_history(conn, note_path)? {
-        Some(h) => h,
-        None => return Ok(Vec::new()),
-    };
-
-    let mut versions = Vec::new();
-
-    // Base version
-    versions.push(ReconstructedVersion {
-        note_path: note_path.to_string(),
-        version_id: None,
-        content: history.base.original_content.clone(),
-        created_at: history.base.created_at.clone(),
-    });
-
-    let mut current_text = history.base.original_content;
-
-    for delta in history.deltas {
-        current_text = apply_patch(&current_text, &delta.delta_patch)?;
-        versions.push(ReconstructedVersion {
-            note_path: note_path.to_string(),
-            version_id: Some(delta.id),
-            content: current_text.clone(),
-            created_at: delta.created_at,
-        });
-    }
-
-    Ok(versions)
+    atomically(conn, || {
+        // Notes that lose some versions but not all: the first one left is
+        // compared with the original from now on.
+        let mut statement = conn
+            .prepare(
+                "SELECT note_path, MIN(id) FROM note_history_deltas
+                 WHERE created_at >= datetime('now', ?1)
+                   AND note_path IN (SELECT note_path FROM note_history_deltas
+                                     WHERE created_at < datetime('now', ?1))
+                 GROUP BY note_path",
+            )
+            .map_err(|e| e.to_string())?;
+        let first_left = statement
+            .query_map(params![cutoff], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let deltas = conn
+            .execute(
+                "DELETE FROM note_history_deltas
+                 WHERE created_at < datetime('now', ?1)",
+                params![cutoff],
+            )
+            .map_err(|e| e.to_string())?;
+        // Purge base snapshots that are both older than the cutoff AND have no
+        // surviving deltas (a base is still the newest point of a live timeline,
+        // so we must not delete it just for being old while deltas remain).
+        let bases = conn
+            .execute(
+                "DELETE FROM note_history_base
+                 WHERE created_at < datetime('now', ?1)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM note_history_deltas d
+                       WHERE d.note_path = note_history_base.note_path
+                   )",
+                params![cutoff],
+            )
+            .map_err(|e| e.to_string())?;
+        for (note_path, id) in first_left {
+            rebase(conn, &note_path, id, None)?;
+        }
+        Ok(deltas + bases)
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_patch_generate_and_apply() {
-        let old_text = "Line 1\nLine 2\nLine 3";
-        let new_text = "Line 1\nLine 2 Modified\nLine 3\nLine 4";
-
-        let patch = generate_patch(old_text, new_text);
-        assert!(!patch.is_empty());
-
-        let applied = apply_patch(old_text, &patch).unwrap();
-        assert_eq!(applied, new_text);
-    }
-
-    #[test]
-    fn test_delta_history_engine_sqlite() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "
-            CREATE TABLE note_history_base (
-                note_path TEXT PRIMARY KEY,
-                original_content TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE note_history_deltas (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                note_path TEXT NOT NULL,
-                delta_patch TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-            ",
-        )
-        .unwrap();
-
-        let path = "/vault/test.md";
-
-        // Step 1: Base recording
-        let d1 = record_note_version(&conn, path, "Version 1\nHello World").unwrap();
-        assert_eq!(d1, None);
-
-        // Step 2: No change -> no delta
-        let d2 = record_note_version(&conn, path, "Version 1\nHello World").unwrap();
-        assert_eq!(d2, None);
-
-        // Step 3: Change -> Delta 1
-        let d3 = record_note_version(&conn, path, "Version 2\nHello World\nLine 3").unwrap();
-        assert_eq!(d3, Some(1));
-
-        // Step 4: Change -> Delta 2
-        let d4 = record_note_version(&conn, path, "Version 3\nHello Universe\nLine 3").unwrap();
-        assert_eq!(d4, Some(2));
-
-        // Reconstruct latest
-        let latest = reconstruct_note_version(&conn, path, None).unwrap();
-        assert_eq!(latest, "Version 3\nHello Universe\nLine 3");
-
-        // Reconstruct at Delta 1
-        let at_d1 = reconstruct_note_version(&conn, path, Some(1)).unwrap();
-        assert_eq!(at_d1, "Version 2\nHello World\nLine 3");
-
-        // Reconstruct base (before Delta 1, e.g., target_delta_id = 0)
-        let at_base = reconstruct_note_version(&conn, path, Some(0)).unwrap();
-        assert_eq!(at_base, "Version 1\nHello World");
-    }
-
-    #[test]
-    fn test_purge_expired_history() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "
-            CREATE TABLE note_history_base (
-                note_path TEXT PRIMARY KEY,
-                original_content TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE note_history_deltas (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                note_path TEXT NOT NULL,
-                delta_patch TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-            ",
-        )
-        .unwrap();
-
-        // Fresh note: everything kept.
-        conn.execute(
-            "INSERT INTO note_history_base (note_path, original_content, created_at)
-             VALUES ('fresh', 'v0', datetime('now'))",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO note_history_deltas (note_path, delta_patch, created_at)
-             VALUES ('fresh', '+v1', datetime('now'))",
-            [],
-        )
-        .unwrap();
-
-        // Old note with only old deltas: fully purged.
-        conn.execute(
-            "INSERT INTO note_history_base (note_path, original_content, created_at)
-             VALUES ('old', 'v0', datetime('now', '-100 days'))",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO note_history_deltas (note_path, delta_patch, created_at)
-             VALUES ('old', '+v1', datetime('now', '-100 days'))",
-            [],
-        )
-        .unwrap();
-
-        // Old base with a FRESH delta: base must survive (still the newest
-        // point of a live timeline).
-        conn.execute(
-            "INSERT INTO note_history_base (note_path, original_content, created_at)
-             VALUES ('mixed', 'v0', datetime('now', '-100 days'))",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO note_history_deltas (note_path, delta_patch, created_at)
-             VALUES ('mixed', '+v1', datetime('now'))",
-            [],
-        )
-        .unwrap();
-
-        let removed = purge_expired_history(&conn, 30).unwrap();
-        // 'old' delta + 'old' base are purged; 'mixed' base survives (fresh
-        // delta), 'fresh' rows survive.
-        assert_eq!(removed, 2);
-
-        let bases: i64 = conn
-            .query_row("SELECT COUNT(*) FROM note_history_base", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(bases, 2, "fresh + mixed bases must survive");
-        let deltas: i64 = conn
-            .query_row("SELECT COUNT(*) FROM note_history_deltas", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(deltas, 2, "fresh + mixed deltas must survive");
-
-        // retention_days == 0 keeps everything.
-        let removed_zero = purge_expired_history(&conn, 0).unwrap();
-        assert_eq!(removed_zero, 0);
-    }
-
-    #[test]
-    fn test_squash_checkpoint_after_50_deltas() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "
-            CREATE TABLE note_history_base (
-                note_path TEXT PRIMARY KEY,
-                original_content TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE note_history_deltas (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                note_path TEXT NOT NULL,
-                delta_patch TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-            ",
-        )
-        .unwrap();
-
-        let path = "/vault/squash.md";
-        record_note_version(&conn, path, "v0").unwrap();
-
-        // Push 55 small changes: 50 stay as deltas, the 51st triggers a squash.
-        let mut content = "v0".to_string();
-        for i in 1..=55 {
-            content = format!("v{}", i);
-            record_note_version(&conn, path, &content).unwrap();
-        }
-
-        // The 51st change triggered a squash (delta chain reset to 0); the
-        // 4 changes after it (52..=55) are fresh deltas.
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM note_history_deltas WHERE note_path = ?1",
-                params![path],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 4);
-
-        // Base holds the squash checkpoint (v51); the 4 trailing deltas
-        // advance it to v55.
-        let base: String = conn
-            .query_row(
-                "SELECT original_content FROM note_history_base WHERE note_path = ?1",
-                params![path],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(base, "v51");
-
-        // Reconstruction still yields the latest content after the squash.
-        let latest = reconstruct_note_version(&conn, path, None).unwrap();
-        assert_eq!(latest, "v55");
-    }
-}
+#[path = "history_tests.rs"]
+mod tests;

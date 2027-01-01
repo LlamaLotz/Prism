@@ -30,7 +30,7 @@ const TIER_FOR_KIND: Record<ToolKind, 'quick'|'standard'|'heavy'> = { flashcards
 const TIER_LABEL: Record<'quick'|'standard'|'heavy', string> = { quick: 'Quick', standard: 'Standard', heavy: 'Heavy' };
 const STUDY_TOOL_ICONS = {table:Table2,quiz:ListChecks,flashcards:Layers,podcast:Headphones,slides:Presentation,mindmap:Network};
 
-export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,unsavedPaths=[],config,modelPicker,onVaultChanged,onConfigChange,onSourceChooserStateChange,registerSourceChooserActions,onRevealSourcesSidebar,researchRequest,onResearchRequestHandled,workspaceOpen=true,sourceInvalidation=null}:{vaultPath:string;onImport:()=>void;onOpenNote:(path:string)=>void;onOpenSettings:()=>void;unsavedPaths?:string[];config:OmniRouteConfig;modelPicker?:ChatModelPicker;onVaultChanged?:()=>void;onConfigChange?:(patch:Partial<OmniRouteConfig>)=>void|Promise<unknown>;onSourceChooserStateChange?:(state:NotebookSourceChooserState)=>void;registerSourceChooserActions?:(actions:NotebookSourceChooserActions|null)=>void;onRevealSourcesSidebar?:()=>void;researchRequest?:NotebookResearchRequest|null;onResearchRequestHandled?:()=>void;workspaceOpen?:boolean;sourceInvalidation?:NotebookSourceTreeInvalidation|null}){
+export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,unsavedPaths=[],config,modelPicker,onVaultChanged,onConfigChange,onSourceChooserStateChange,registerSourceChooserActions,onRevealSourcesSidebar,researchRequest,onResearchRequestHandled,onNotebookOpenChange,workspaceOpen=true,sourceInvalidation=null}:{vaultPath:string;onImport:()=>void;onOpenNote:(path:string)=>void;onOpenSettings:()=>void;unsavedPaths?:string[];config:OmniRouteConfig;modelPicker?:ChatModelPicker;onVaultChanged?:()=>void;onConfigChange?:(patch:Partial<OmniRouteConfig>)=>void|Promise<unknown>;onSourceChooserStateChange?:(state:NotebookSourceChooserState)=>void;registerSourceChooserActions?:(actions:NotebookSourceChooserActions|null)=>void;onRevealSourcesSidebar?:()=>void;researchRequest?:NotebookResearchRequest|null;onResearchRequestHandled?:()=>void;onNotebookOpenChange?:(open:boolean)=>void;workspaceOpen?:boolean;sourceInvalidation?:NotebookSourceTreeInvalidation|null}){
  const [library,setLibrary]=useState(true);const [allMaterials,setAllMaterials]=useState<Artifact[]>([]);
  const dialogs=useDialog();const shared=useSharedStudy(vaultPath);
  const [collections,setCollections]=useState<Collection[]>([]);const [selected,setSelected]=useState('');const [sources,setSources]=useState<StudySource[]>([]);const [notes,setNotes]=useState<StudySource[]>([]);const [pane,setPane]=useState<StudyPane>('chat');
@@ -42,7 +42,7 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
  const justCreatedTimers=useRef(new Map<string, number>());
  const [revealRevision,setRevealRevision]=useState(0);
  const [configure,setConfigure]=useState<ToolKind|null>(null);const generationDialog=useRef<HTMLDialogElement>(null);
- const [research,setResearch]=useState<{key:number;query:string;depth:ResearchDepth;autoStart?:boolean}|null>(null);const [researchMenu,setResearchMenu]=useState(false);const researchMenuRoot=useRef<HTMLDivElement>(null);const researchMenuBody=useRef<HTMLDivElement>(null);const researchTrigger=useRef<HTMLSpanElement>(null);const [researchPos,setResearchPos]=useState({left:0,top:0});
+ const [research,setResearch]=useState<{key:number;query:string;depth:ResearchDepth;autoStart?:boolean;depthRequest?:{depth:ResearchDepth;key:number}}|null>(null);const [researchMenu,setResearchMenu]=useState(false);const researchMenuRoot=useRef<HTMLDivElement>(null);const researchMenuBody=useRef<HTMLDivElement>(null);const researchTrigger=useRef<HTMLSpanElement>(null);const [researchPos,setResearchPos]=useState({left:0,top:0});
  useLayoutEffect(()=>{
   if(!researchMenu)return;
   const rect=researchTrigger.current?.getBoundingClientRect();if(!rect)return;
@@ -65,31 +65,22 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
  useEffect(()=>{alive.current=true;return()=>{alive.current=false;operation.current++;justCreatedTimers.current.forEach(timer=>window.clearTimeout(timer));justCreatedTimers.current.clear();};},[]);
  function notifyError(e:unknown){if(alive.current)toast.error(String((e as Error)?.message??e),{key:'study-error',title:'Notebook error'});}
  const active=collections.find(c=>c.id===selected);
- const openResearchRun=(depth:ResearchDepth)=>{setResearchMenu(false);setResearch({key:Date.now(),query:active?.title??'',depth,autoStart:false});};
- // Vault Sidebar Research action: open straight into the active notebook (or
- // attach to the first notebook when arriving from another view). Each request
- // key is consumed exactly once; subsequent library/back-navigation changes
- // must never re-trigger the handler and snap the user back into the notebook.
+ // A sheet that is already open is never restarted: it may only change depth.
+ const openResearchRun=(depth:ResearchDepth)=>{setResearchMenu(false);setResearch(open=>open?{...open,depthRequest:{depth,key:Date.now()}}:{key:Date.now(),query:active?.title??'',depth,autoStart:false});};
+ // The App asks for a notebook only while one is open, and sends the Sidebar's
+ // Research here. Each request key is consumed exactly once.
+ const notebookOpen=!library&&!!active;
+ useEffect(()=>{onNotebookOpenChange?.(notebookOpen);},[notebookOpen]);
+ useEffect(()=>()=>onNotebookOpenChange?.(false),[]);
  const handledResearchRequest=useRef<number|null>(null);
- const selectFirstAfterCollectionsLoad=useRef(false);
  const researchRequestHandledRef=useRef(onResearchRequestHandled);researchRequestHandledRef.current=onResearchRequestHandled;
  useEffect(()=>{
   if(!researchRequest)return;
   if(handledResearchRequest.current===researchRequest.key)return;
   handledResearchRequest.current=researchRequest.key;
-  setLibrary(false);
-  if(selected){
-   selectFirstAfterCollectionsLoad.current=false;
-  } else if(collections.length){
-   setSelected(collections[0].id);
-   selectFirstAfterCollectionsLoad.current=false;
-  } else {
-   selectFirstAfterCollectionsLoad.current=true;
-  }
-  const target=collections.find(c=>c.id===selected)??collections[0];
-  setResearch({key:researchRequest.key,query:researchRequest.query??target?.title??'',depth:researchRequest.depth,autoStart:false});
+  openResearchRun(researchRequest.depth);
   researchRequestHandledRef.current?.();
- },[researchRequest?.key,researchRequest?.depth,researchRequest?.query,collections,selected]);
+ },[researchRequest?.key]);
  const announceCollectionsChanged=()=>{try{window.dispatchEvent(new CustomEvent('study-collections-changed',{detail:{vaultPath}}));}catch{/* non-browser environment */}};
  const lastSession=useRef<string|null>(null);useEffect(()=>{const session=shared.active;if(session&&session!==lastSession.current){const linked=shared.details[session]?.collectionId;if(linked){setSelected(linked);setLibrary(false);}lastSession.current=session;}},[shared.active,shared.details]);
  // Server-confirmed collections vs optimistic source overrides live in refs so
@@ -133,11 +124,6 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
    if(!server||sameIdList(server.sourceIds,override))optimisticSourceIdsRef.current.delete(id);
   }
   syncCollectionsView();
-  if(selectFirstAfterCollectionsLoad.current&&serverCollectionsRef.current.length){
-   selectFirstAfterCollectionsLoad.current=false;
-   const first=serverCollectionsRef.current[0].id;
-   setSelected(current=>current||first);
-  }
   // eslint-disable-next-line react-hooks/exhaustive-deps
  },[vaultPath]);
  useEffect(()=>{void study.request<Artifact[]>(vaultPath,'artifacts').then(setAllMaterials).catch(()=>{});void loadCollections().catch(e=>notifyError(e));},[loadCollections]);
@@ -925,7 +911,7 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
   </div>
   {research&&<div className="study-research-sheet" data-research-sheet="" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)setResearch(null);}}>
    <div className="study-research-sheet__panel">
-    <ResearchPanel key={research.key} vaultPath={vaultPath} collectionId={selected||null} collections={collections} initialQuery={research.query} initialDepth={research.depth} includeWebDefault useSourcesDefault autoStart={research.autoStart === true} onClose={()=>setResearch(null)} onAdded={async collection=>{commitServerCollection(collection);announceCollectionsChanged();await refreshSelection();}} onVaultChanged={onVaultChanged} onOpenSettings={onOpenSettings}/>
+    <ResearchPanel key={research.key} vaultPath={vaultPath} collectionId={selected||null} collections={collections} initialQuery={research.query} initialDepth={research.depth} includeWebDefault useSourcesDefault autoStart={research.autoStart === true} depthRequest={research.depthRequest} onClose={()=>setResearch(null)} onAdded={async collection=>{commitServerCollection(collection);announceCollectionsChanged();await refreshSelection();}} onVaultChanged={onVaultChanged} onOpenSettings={onOpenSettings}/>
    </div>
   </div>}
   {sourcePreview&&<div className="study-source-preview-overlay" role="dialog" aria-modal="true" aria-label="Source preview" onMouseDown={e=>{if(e.target===e.currentTarget)setSourcePreview(null);}}>

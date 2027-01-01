@@ -261,6 +261,7 @@ const settings = {
   appearance: {
     themeStyle: query.get('theme') || 'industrial',
     themeMode: query.get('mode') || 'dark',
+    appIcon: query.get('appicon') || '',
     darkVariant: query.has('pure-black') ? 'pure-black' : (query.get('darkVariant') || query.get('variant') || 'default'),
     liquidGlassOpacity: 0.93,
     glossEffects: query.get('effects') || 'balanced',
@@ -335,7 +336,10 @@ const customFontsFixture: Array<{ id: string; family: string; fileName: string; 
     ? [{ id: 'font_fixture1', family: 'Fixture Sans', fileName: 'FixtureSans.ttf', format: 'ttf', sizeBytes: 48210 }]
     : [];
 const documentId = 'a'.repeat(64);
-let researchSession: any = null;
+// Research sessions by id. A spec seeds saved ones and changes the running one.
+const researchSessions: Record<string, any> = {};
+let researchRuns = 0;
+const urlNotes: Record<string, string> = {};
 let webMcpInstalled = query.has('ws-ready');
 let webMcpEnabled = query.has('ws-ready');
 let webMcpRunning = query.has('ws-ready');
@@ -749,7 +753,37 @@ const writeFixtureNote = (path: string, content: string) => {
 };
 Object.assign(window, { fixtureHeldWrites: heldWrites });
 // A spec changes a note's revision to make it "changed outside the app".
+type FixtureVersion = { note_path: string; version_id: number | null; content: string; created_at: string };
+const fixtureVersions = (): FixtureVersion[] => ((window as any).fixtureVersions ??= []);
+/** The line patch the backend makes, for the small texts of the fixtures. */
+const fixturePatch = (from: string, to: string): string => {
+  if (from === to) return '';
+  const a = from.split('\n');
+  const b = to.split('\n');
+  const common = a.map(() => 0).concat(0).map(() => new Array<number>(b.length + 1).fill(0));
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      common[i][j] = a[i] === b[j] ? common[i + 1][j + 1] + 1 : Math.max(common[i + 1][j], common[i][j + 1]);
+    }
+  }
+  const out: string[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] === b[j]) { out.push(` ${a[i]}`); i++; j++; }
+    else if (i < a.length && (j >= b.length || common[i + 1][j] >= common[i][j + 1])) out.push(`-${a[i++]}`);
+    else out.push(`+${b[j++]}`);
+  }
+  return out.join('\n');
+};
 const revisionOf = (path: string): string => (window as any).fixtureRevisions?.[path] ?? 'fixture-1';
+const addResearchNote = (relativePath: string) => {
+  const name = relativePath.split('/').pop()!;
+  vaultFiles = [...vaultFiles, { path: `/vault/${relativePath}`, relativePath, name, title: name.replace(/\.md$/, ''), updatedAt: 2 }];
+  vaultFolders = [...new Set([...vaultFolders, 'Researched Sources', relativePath.slice(0, relativePath.lastIndexOf('/'))])];
+  noteContents[`/vault/${relativePath}`] = `# ${name.replace(/\.md$/, '')}\n\nSaved from research.\n`;
+  return relativePath;
+};
 const emitEvent = (event: string, payload: unknown) => {
   for (const id of eventHandlers[event] ?? []) eventCallbacks[id]?.({ event, id, payload });
 };
@@ -974,6 +1008,8 @@ const fixtureResolveNoteRefs = (args: any) => {
 };
 Object.assign(window, {
   fixtureEmit: emitEvent,
+  fixtureSeedResearch: (rows: any[]) => { for (const row of rows) researchSessions[row.sessionId] = structuredClone(row); },
+  fixtureResearchPatch: (id: string, patch: any) => { Object.assign(researchSessions[id], structuredClone(patch)); },
   fixtureAddResolvable: (note: typeof extraResolvableNotes[number]) => {
     extraResolvableNotes.push(structuredClone(note));
   },
@@ -1135,7 +1171,39 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           noteContents[created] = args.content ?? '';
           return created;
         }
-        case 'get_all_reconstructed_versions': return structuredClone((window as any).fixtureVersions ?? []);
+        case 'record_note_version': {
+          if ((window as any).fixtureRecordFails) throw new Error('database is locked');
+          const all = fixtureVersions();
+          const own = all.filter((v) => v.note_path === args.notePath);
+          if (own.at(-1)?.content === args.content) return null;
+          const version_id = own.length ? Math.max(0, ...all.map((v) => v.version_id ?? 0)) + 1 : null;
+          all.push({ note_path: args.notePath, version_id, content: args.content, created_at: new Date().toISOString() });
+          return version_id;
+        }
+        case 'get_note_history': {
+          if ((window as any).fixtureHistoryFails) throw new Error('database is locked');
+          const own = fixtureVersions().filter((v) => v.note_path === args.notePath);
+          return own.map((v, i) => {
+            const before = i ? own[i - 1].content.split('\n') : v.content.split('\n');
+            const now = v.content.split('\n');
+            return {
+              version_id: v.version_id,
+              created_at: v.created_at,
+              added: now.filter((line) => !before.includes(line)).length,
+              removed: before.filter((line) => !now.includes(line)).length,
+              size: new Blob([v.content]).size,
+            };
+          });
+        }
+        case 'reconstruct_note_version': {
+          const found = fixtureVersions().find(
+            (v) => v.note_path === args.notePath && (v.version_id ?? 0) === args.targetDeltaId,
+          );
+          if (!found) throw new Error('This version is no longer in the history.');
+          const delay = Number((window as any).fixtureVersionDelays?.[args.targetDeltaId] ?? 0);
+          if (delay) await new Promise<void>((resolve) => setTimeout(resolve, delay));
+          return { content: found.content, changes: args.current == null ? null : fixturePatch(args.current, found.content) };
+        }
         case 'read_note_chunk': {
           if ((window as any).fixtureMissing?.includes(args.path)) throw new Error('The system cannot find the file specified. (os error 2)');
           // Text that takes a while to arrive from disk.
@@ -1662,11 +1730,25 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           return { enabled: webMcpEnabled, running: webMcpRunning };
         }
         case 'research_start': {
-          researchSession = { sessionId: 'ses1', jobId: 'job1', query: args.query, depth: args.depth, includeWeb: args.includeWeb, useSources: args.useSources, collectionId: args.collectionId ?? null, status: 'running', phase: 'planning', progress: 0, candidates: [], addedKeys: [], error: null, created: 1 };
-          return { jobId: 'job1', sessionId: 'ses1' };
+          const run = ++researchRuns;
+          researchSessions[`ses${run}`] = { sessionId: `ses${run}`, jobId: `job${run}`, query: args.query, depth: args.depth, includeWeb: args.includeWeb, useSources: args.useSources, collectionId: args.collectionId ?? null, followUpOf: args.followUpOf ?? null, status: 'running', phase: 'planning', progress: 0, candidates: [], addedKeys: [], error: null, created: run };
+          return { jobId: `job${run}`, sessionId: `ses${run}` };
         }
-        case 'research_get': return structuredClone(researchSession ?? { sessionId: 'ses1', jobId: 'job1', query: '', depth: 'discover', includeWeb: true, useSources: false, collectionId: null, status: 'running', phase: 'planning', progress: 0, candidates: [], addedKeys: [], error: null, created: 1 });
-        case 'research_cancel': if (researchSession) researchSession.status = 'cancelled'; return;
+        case 'research_get': {
+          if (!researchSessions[args.sessionId]) throw new Error('NOT_FOUND: No such research');
+          return structuredClone(researchSessions[args.sessionId]);
+        }
+        case 'research_cancel': for (const row of Object.values(researchSessions)) if (row.jobId === args.jobId) { row.status = 'cancelled'; row.phase = 'cancelled'; } return;
+        case 'research_list': return Object.values(researchSessions).sort((a, b) => b.created - a.created).map(({ sessionId, query: asked, depth, status, created, stats, followUpOf }) => ({ sessionId, query: asked, depth, status, created, stats, followUpOf }));
+        case 'research_delete': delete researchSessions[args.sessionId]; return null;
+        case 'research_save_report': return { path: addResearchNote('Researched Sources/Report.md') };
+        case 'research_add_url_note': {
+          const known = urlNotes[args.url];
+          if (known) return { path: known, existing: true };
+          if (/127\.0\.0\.1|localhost/.test(args.url)) throw new Error('Blocked non-public address 127.0.0.1');
+          urlNotes[args.url] = addResearchNote(`Researched Sources/Saved page ${Object.keys(urlNotes).length + 1}.md`);
+          return { path: urlNotes[args.url], existing: false };
+        }
         case 'research_add_sources': {
           const collection = collections.find((c) => c.id === args.collectionId);
           if (!collection) throw new Error('Notebook not found');
@@ -1675,7 +1757,7 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         }
         case 'research_create_notes': {
           const folder = `Researched Sources/${args.folder}`;
-          return { folder, paths: (args.keys as string[]).map((key) => `${folder}/${String(key).replace(/[^a-z0-9]+/gi, '-')}.md`) };
+          return { folder, paths: (args.keys as string[]).map((key) => addResearchNote(`${folder}/${String(key).replace(/[^a-z0-9]+/gi, '-')}.md`)) };
         }
         case 'research_preview': return { title: `Preview ${args.key}`, text: `Extracted text for ${args.key}.`, url: 'https://example.com/preview', chars: 32 };
         case 'research_add_url': {

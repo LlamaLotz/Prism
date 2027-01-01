@@ -11,421 +11,76 @@
   }
 }
 
-/* Stable host box matching the Liquid Glass canvas: the CSS glass keeps the
-   same position and size even when the WebGL component is not mounted or is
-   torn down after a lost context. */
+/* The recorded square (336px at full size), scaled like fit() in the Liquid
+   Glass Logo: its frame is up to 48rem wide and 480px high, and it needs 486 by
+   384 of that (1.9 and 1.5 logo sizes of 256px) before it shrinks. */
 .splash-logo-host {
   position: relative;
-  width: 100%;
-  height: 480px;
-  max-height: calc(100vh - 6rem);
-  min-height: 16rem;
-}
-
-/* CSS glass stand-in for the WebGL liquid-glass logo. Geometry mirrors
-   liquidGlassLogoDefaults: the plate unit is 256px at fit 1, the logo rests at
-   logoScale (0.72) of that unit, and the young lens is a 0.725 sphere.
-   Shape uses clip-path polygons rather than border-radius because themes
-   (industrial) reset border-radius with !important. */
-.splash-glass {
-  --splash-unit: 256px;
-  --splash-glass-delay: 0ms;
-  --splash-morph-duration: 1800ms;
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
-  opacity: 1;
-  transition: opacity 300ms ease-in-out;
-}
-
-.splash-glass-defs {
-  position: absolute;
-  width: 0;
-  height: 0;
-  overflow: hidden;
-  pointer-events: none;
-}
-
-.splash-glass-echo {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: calc(var(--splash-unit) * 1.3);
-  height: calc(var(--splash-unit) * 1.3);
-  transform: translate(-50%, -50%);
-  border-radius: 50%;
-  background: radial-gradient(
-    circle,
-    rgba(84, 154, 232, 0.22) 0%,
-    rgba(42, 104, 184, 0.1) 42%,
-    rgba(14, 44, 94, 0) 68%
-  );
-  filter: blur(calc(var(--splash-unit) * 0.03));
-  opacity: 0.5;
-}
-
-.splash-glass-lens {
-  position: relative;
   flex: none;
-  width: var(--splash-unit);
-  height: var(--splash-unit);
-  overflow: hidden;
-  transform: scale(0.725);
-  transform-origin: center;
-  clip-path: circle(50%);
-  isolation: isolate;
-  will-change: transform, clip-path;
+  aspect-ratio: 1;
+  width: min(
+    336px,
+    calc(min(90vw, 48rem) * 336 / 486),
+    calc(max(16rem, min(480px, 100vh - 6rem)) * 336 / 384)
+  );
 }
 
-.splash-glass-tile {
+.splash-video,
+.splash-still {
   position: absolute;
   inset: 0;
-  background:
-    radial-gradient(75% 65% at 32% 22%, rgba(120, 152, 196, 0.16), rgba(4, 9, 17, 0) 58%),
-    radial-gradient(105% 105% at 72% 82%, rgba(20, 62, 116, 0.2), rgba(3, 7, 14, 0) 60%),
-    linear-gradient(160deg, #080f1b 0%, #050a13 55%, #02050a 100%);
-  backdrop-filter: blur(18px) saturate(1.15);
-  -webkit-backdrop-filter: blur(18px) saturate(1.15);
-  opacity: 1;
-}
-
-.splash-glass-depth {
-  position: absolute;
-  inset: 0;
-  background:
-    radial-gradient(closest-side, rgba(0, 0, 0, 0) 52%, rgba(0, 0, 0, 0.62) 100%),
-    linear-gradient(150deg, rgba(255, 255, 255, 0.06) 0%, rgba(255, 255, 255, 0) 30%);
-  opacity: 1;
-}
-
-.splash-glass-refraction {
-  position: absolute;
-  inset: 0;
-  overflow: hidden;
-  mix-blend-mode: screen;
-  opacity: 0.85;
-  -webkit-mask-image: radial-gradient(closest-side, transparent 46%, #000 76%);
-  mask-image: radial-gradient(closest-side, transparent 46%, #000 76%);
-}
-
-.splash-glass-refraction img {
-  position: absolute;
-  left: 50%;
-  top: 50%;
+  display: block;
   width: 100%;
   height: 100%;
-  padding: 14%;
-  box-sizing: border-box;
-  object-fit: contain;
-  transform: translate(-50%, -50%) scale(1.48);
-  transform-origin: center;
-  filter: url(#splash-glass-refract) blur(0.35px) saturate(1.25);
-  will-change: transform;
-}
-
-.splash-glass-logo {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: 100%;
-  height: 100%;
-  padding: 14%;
-  box-sizing: border-box;
-  object-fit: contain;
-  transform: translate(-50%, -50%) scale(1.43);
-  transform-origin: center;
-  user-select: none;
-  -webkit-user-drag: none;
-  will-change: transform;
-}
-
-.splash-glass-glare {
-  position: absolute;
-  inset: 0;
-  background:
-    radial-gradient(52% 40% at 68% 22%, rgba(196, 224, 252, 0.34), rgba(196, 224, 252, 0) 72%),
-    radial-gradient(36% 28% at 25% 78%, rgba(20, 110, 208, 0.2), rgba(20, 110, 208, 0) 75%),
-    linear-gradient(
-      138deg,
-      rgba(255, 255, 255, 0.14) 0%,
-      rgba(255, 255, 255, 0) 25%,
-      rgba(255, 255, 255, 0) 68%,
-      rgba(96, 178, 255, 0.14) 100%
-    );
-  mix-blend-mode: screen;
-  opacity: 1;
-}
-
-.splash-glass-glare::after {
-  content: '';
-  position: absolute;
-  left: 58%;
-  top: 12%;
-  width: 21%;
-  height: 15%;
-  border-radius: 50%;
-  background: radial-gradient(
-    ellipse at center,
-    rgba(255, 255, 255, 0.68),
-    rgba(255, 255, 255, 0) 70%
-  );
-  transform: rotate(-18deg);
-  filter: blur(calc(var(--splash-unit) * 0.008));
-}
-
-/* Bright thin spectral rim: orange/red top-right through white to deep blue
-   on the left and bottom, drawn as an even-odd polygon ring that follows the
-   circle -> rounded-tile shape morph without relying on border-radius. */
-.splash-glass-rim {
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(
-    225deg,
-    #ff9a58 0%,
-    #ff4b2e 9%,
-    #ffe9df 20%,
-    #e8f6ff 34%,
-    #8fdcff 48%,
-    #3b9bff 63%,
-    #1a5cff 80%,
-    #0a2f9c 100%
-  );
-  clip-path: polygon(evenodd, 50.00% 0.00%, 57.82% 0.62%, 65.45% 2.45%, 72.70% 5.45%, 79.39% 9.55%, 85.36% 14.64%, 90.45% 20.61%, 94.55% 27.30%, 97.55% 34.55%, 99.38% 42.18%, 100.00% 50.00%, 99.38% 57.82%, 97.55% 65.45%, 94.55% 72.70%, 90.45% 79.39%, 85.36% 85.36%, 79.39% 90.45%, 72.70% 94.55%, 65.45% 97.55%, 57.82% 99.38%, 50.00% 100.00%, 42.18% 99.38%, 34.55% 97.55%, 27.30% 94.55%, 20.61% 90.45%, 14.64% 85.36%, 9.55% 79.39%, 5.45% 72.70%, 2.45% 65.45%, 0.62% 57.82%, 0.00% 50.00%, 0.62% 42.18%, 2.45% 34.55%, 5.45% 27.30%, 9.55% 20.61%, 14.64% 14.64%, 20.61% 9.55%, 27.30% 5.45%, 34.55% 2.45%, 42.18% 0.62%, 50.00% 1.10%, 57.65% 1.70%, 65.11% 3.49%, 72.20% 6.43%, 78.74% 10.44%, 84.58% 15.42%, 89.56% 21.26%, 93.57% 27.80%, 96.51% 34.89%, 98.30% 42.35%, 98.90% 50.00%, 98.30% 57.65%, 96.51% 65.11%, 93.57% 72.20%, 89.56% 78.74%, 84.58% 84.58%, 78.74% 89.56%, 72.20% 93.57%, 65.11% 96.51%, 57.65% 98.30%, 50.00% 98.90%, 42.35% 98.30%, 34.89% 96.51%, 27.80% 93.57%, 21.26% 89.56%, 15.42% 84.58%, 10.44% 78.74%, 6.43% 72.20%, 3.49% 65.11%, 1.70% 57.65%, 1.10% 50.00%, 1.70% 42.35%, 3.49% 34.89%, 6.43% 27.80%, 10.44% 21.26%, 15.42% 15.42%, 21.26% 10.44%, 27.80% 6.43%, 34.89% 3.49%, 42.35% 1.70%);
-  opacity: 1;
-  filter: drop-shadow(0 0 calc(var(--splash-unit) * 0.008) rgba(130, 190, 255, 0.45));
-}
-
-/* Visibility across the splash phases. */
-.splash-screen-container[data-splash-presentation='crossfade'] .splash-glass {
-  opacity: 0;
-}
-
-.splash-screen-container[data-splash-presentation='webgl'] .splash-glass {
-  opacity: 0;
   pointer-events: none;
 }
 
-.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass {
-  opacity: 1;
-  transition-duration: 180ms;
-}
-
-.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass {
-  opacity: 1;
-}
-
-/* CSS glass entrance when WebGL is unavailable, lost, or boot won the race.
-   Keyframe times mirror the WebGL logo sequence (1.8s): sphere -> rounded
-   tile by 0.36s, lens grows slightly to 1.05, glass clears from 1.05s to
-   1.4s, artwork settles by 1.28s, then only the smaller plain logo remains. */
-.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass-lens {
-  animation:
-    splash-glass-shape var(--splash-morph-duration) linear var(--splash-glass-delay) both,
-    splash-glass-lens var(--splash-morph-duration) linear var(--splash-glass-delay) both;
-}
-
-.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass-logo {
-  animation: splash-glass-logo var(--splash-morph-duration) linear
-    var(--splash-glass-delay) both;
-}
-
-.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass-refraction img {
-  animation: splash-glass-refraction var(--splash-morph-duration) linear
-    var(--splash-glass-delay) both;
-}
-
-.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass-rim {
-  animation:
-    splash-glass-rim-shape var(--splash-morph-duration) linear var(--splash-glass-delay) both,
-    splash-glass-fade var(--splash-morph-duration) linear var(--splash-glass-delay) both;
-}
-
-.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass-tile,
-.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass-depth,
-.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass-glare,
-.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass-refraction {
-  animation: splash-glass-fade var(--splash-morph-duration) linear
-    var(--splash-glass-delay) both;
-}
-
-.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass-echo {
-  animation: splash-glass-echo-fade var(--splash-morph-duration) linear
-    var(--splash-glass-delay) both;
-}
-
-@keyframes splash-glass-shape {
-  0%,
-  16% {
-    clip-path: polygon(50.00% 0.00%, 57.82% 0.62%, 65.45% 2.45%, 72.70% 5.45%, 79.39% 9.55%, 85.36% 14.64%, 90.45% 20.61%, 94.55% 27.30%, 97.55% 34.55%, 99.38% 42.18%, 100.00% 50.00%, 99.38% 57.82%, 97.55% 65.45%, 94.55% 72.70%, 90.45% 79.39%, 85.36% 85.36%, 79.39% 90.45%, 72.70% 94.55%, 65.45% 97.55%, 57.82% 99.38%, 50.00% 100.00%, 42.18% 99.38%, 34.55% 97.55%, 27.30% 94.55%, 20.61% 90.45%, 14.64% 85.36%, 9.55% 79.39%, 5.45% 72.70%, 2.45% 65.45%, 0.62% 57.82%, 0.00% 50.00%, 0.62% 42.18%, 2.45% 34.55%, 5.45% 27.30%, 9.55% 20.61%, 14.64% 14.64%, 20.61% 9.55%, 27.30% 5.45%, 34.55% 2.45%, 42.18% 0.62%);
-  }
-  20%,
-  100% {
-    clip-path: polygon(50.00% 0.00%, 57.92% 0.00%, 66.25% 0.00%, 75.48% 0.00%, 85.04% 1.77%, 92.97% 7.03%, 98.23% 14.96%, 100.00% 24.52%, 100.00% 33.75%, 100.00% 42.08%, 100.00% 50.00%, 100.00% 57.92%, 100.00% 66.25%, 100.00% 75.48%, 98.23% 85.04%, 92.97% 92.97%, 85.04% 98.23%, 75.48% 100.00%, 66.25% 100.00%, 57.92% 100.00%, 50.00% 100.00%, 42.08% 100.00%, 33.75% 100.00%, 24.52% 100.00%, 14.96% 98.23%, 7.03% 92.97%, 1.77% 85.04%, 0.00% 75.48%, 0.00% 66.25%, 0.00% 57.92%, 0.00% 50.00%, 0.00% 42.08%, 0.00% 33.75%, 0.00% 24.52%, 1.77% 14.96%, 7.03% 7.03%, 14.96% 1.77%, 24.52% 0.00%, 33.75% 0.00%, 42.08% 0.00%);
-  }
-}
-
-@keyframes splash-glass-lens {
-  0%,
-  16% {
-    transform: scale(0.725);
-  }
-  20% {
-    transform: scale(0.92);
-  }
-  36% {
-    transform: scale(1.02);
-  }
-  52%,
-  64% {
-    transform: scale(1.05);
-  }
-  78%,
-  100% {
-    transform: scale(1);
-  }
-}
-
-@keyframes splash-glass-rim-shape {
-  0%,
-  16% {
-    clip-path: polygon(evenodd, 50.00% 0.00%, 57.82% 0.62%, 65.45% 2.45%, 72.70% 5.45%, 79.39% 9.55%, 85.36% 14.64%, 90.45% 20.61%, 94.55% 27.30%, 97.55% 34.55%, 99.38% 42.18%, 100.00% 50.00%, 99.38% 57.82%, 97.55% 65.45%, 94.55% 72.70%, 90.45% 79.39%, 85.36% 85.36%, 79.39% 90.45%, 72.70% 94.55%, 65.45% 97.55%, 57.82% 99.38%, 50.00% 100.00%, 42.18% 99.38%, 34.55% 97.55%, 27.30% 94.55%, 20.61% 90.45%, 14.64% 85.36%, 9.55% 79.39%, 5.45% 72.70%, 2.45% 65.45%, 0.62% 57.82%, 0.00% 50.00%, 0.62% 42.18%, 2.45% 34.55%, 5.45% 27.30%, 9.55% 20.61%, 14.64% 14.64%, 20.61% 9.55%, 27.30% 5.45%, 34.55% 2.45%, 42.18% 0.62%, 50.00% 1.10%, 57.65% 1.70%, 65.11% 3.49%, 72.20% 6.43%, 78.74% 10.44%, 84.58% 15.42%, 89.56% 21.26%, 93.57% 27.80%, 96.51% 34.89%, 98.30% 42.35%, 98.90% 50.00%, 98.30% 57.65%, 96.51% 65.11%, 93.57% 72.20%, 89.56% 78.74%, 84.58% 84.58%, 78.74% 89.56%, 72.20% 93.57%, 65.11% 96.51%, 57.65% 98.30%, 50.00% 98.90%, 42.35% 98.30%, 34.89% 96.51%, 27.80% 93.57%, 21.26% 89.56%, 15.42% 84.58%, 10.44% 78.74%, 6.43% 72.20%, 3.49% 65.11%, 1.70% 57.65%, 1.10% 50.00%, 1.70% 42.35%, 3.49% 34.89%, 6.43% 27.80%, 10.44% 21.26%, 15.42% 15.42%, 21.26% 10.44%, 27.80% 6.43%, 34.89% 3.49%, 42.35% 1.70%);
-  }
-  20%,
-  100% {
-    clip-path: polygon(evenodd, 50.00% 0.00%, 57.92% 0.00%, 66.25% 0.00%, 75.48% 0.00%, 85.04% 1.77%, 92.97% 7.03%, 98.23% 14.96%, 100.00% 24.52%, 100.00% 33.75%, 100.00% 42.08%, 100.00% 50.00%, 100.00% 57.92%, 100.00% 66.25%, 100.00% 75.48%, 98.23% 85.04%, 92.97% 92.97%, 85.04% 98.23%, 75.48% 100.00%, 66.25% 100.00%, 57.92% 100.00%, 50.00% 100.00%, 42.08% 100.00%, 33.75% 100.00%, 24.52% 100.00%, 14.96% 98.23%, 7.03% 92.97%, 1.77% 85.04%, 0.00% 75.48%, 0.00% 66.25%, 0.00% 57.92%, 0.00% 50.00%, 0.00% 42.08%, 0.00% 33.75%, 0.00% 24.52%, 1.77% 14.96%, 7.03% 7.03%, 14.96% 1.77%, 24.52% 0.00%, 33.75% 0.00%, 42.08% 0.00%, 50.00% 1.10%, 57.74% 1.10%, 65.89% 1.10%, 74.92% 1.10%, 84.27% 2.83%, 92.03% 7.97%, 97.17% 15.73%, 98.90% 25.08%, 98.90% 34.11%, 98.90% 42.26%, 98.90% 50.00%, 98.90% 57.74%, 98.90% 65.89%, 98.90% 74.92%, 97.17% 84.27%, 92.03% 92.03%, 84.27% 97.17%, 74.92% 98.90%, 65.89% 98.90%, 57.74% 98.90%, 50.00% 98.90%, 42.26% 98.90%, 34.11% 98.90%, 25.08% 98.90%, 15.73% 97.17%, 7.97% 92.03%, 2.83% 84.27%, 1.10% 74.92%, 1.10% 65.89%, 1.10% 57.74%, 1.10% 50.00%, 1.10% 42.26%, 1.10% 34.11%, 1.10% 25.08%, 2.83% 15.73%, 7.97% 7.97%, 15.73% 2.83%, 25.08% 1.10%, 34.11% 1.10%, 42.26% 1.10%);
-  }
-}
-
-@keyframes splash-glass-logo {
-  0% {
-    transform: translate(-50%, -50%) scale(1.43);
-  }
-  20% {
-    transform: translate(-50%, -50%) scale(1.44);
-  }
-  35% {
-    transform: translate(-50%, -50%) scale(1.33);
-  }
-  44% {
-    transform: translate(-50%, -50%) scale(1.24);
-  }
-  53% {
-    transform: translate(-50%, -50%) scale(1.2);
-  }
-  63% {
-    transform: translate(-50%, -50%) scale(1.11);
-  }
-  71%,
-  100% {
-    transform: translate(-50%, -50%) scale(1);
-  }
-}
-
-@keyframes splash-glass-refraction {
-  0% {
-    transform: translate(-50%, -50%) scale(1.52);
-  }
-  20% {
-    transform: translate(-50%, -50%) scale(1.55);
-  }
-  35% {
-    transform: translate(-50%, -50%) scale(1.42);
-  }
-  53% {
-    transform: translate(-50%, -50%) scale(1.26);
-  }
-  71%,
-  100% {
-    transform: translate(-50%, -50%) scale(1.06);
-  }
-}
-
-@keyframes splash-glass-fade {
-  0%,
-  58% {
-    opacity: 1;
-  }
-  78%,
-  100% {
-    opacity: 0;
-  }
-}
-
-@keyframes splash-glass-echo-fade {
-  0%,
-  58% {
-    opacity: 0.5;
-  }
-  78%,
-  100% {
-    opacity: 0;
-  }
-}
-
-/* Resting CSS logo (fallback completion and the reduced-motion still frame).
-   No tile, glass body, rim or box remains — only the plain smaller logo. */
-.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-lens {
-  animation: none;
-  transform: scale(1);
-  clip-path: none;
-}
-
-.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-logo {
-  animation: none;
-  transform: translate(-50%, -50%) scale(1);
-}
-
-.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-refraction,
-.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-tile,
-.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-depth,
-.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-glare,
-.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-rim,
-.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-echo {
-  animation: none;
+/* The still is the recording's last frame: it takes over without a transition,
+   and fades in softly only when it stands in for the recording. */
+.splash-still {
   opacity: 0;
 }
 
-.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-rim {
-  clip-path: none;
+.splash-still[data-shown='true'] {
+  opacity: 1;
 }
 
-.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-refraction img {
-  animation: none;
-  transform: translate(-50%, -50%) scale(1);
+.splash-still[data-soft='true'],
+.splash-upload {
+  animation: splash-still-in 200ms ease-out both;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .splash-glass {
-    transition-duration: 1ms;
-  }
-  .splash-glass-lens,
-  .splash-glass-logo,
-  .splash-glass-refraction,
-  .splash-glass-refraction img,
-  .splash-glass-tile,
-  .splash-glass-depth,
-  .splash-glass-glare,
-  .splash-glass-rim,
-  .splash-glass-echo {
-    animation: none !important;
-  }
-}
-
-/* Shine overlay for the Liquid Glass logo while the app is still booting.
-   The layer is masked by the logo SVG itself, so the sweep only paints on
-   actual logo pixels instead of drawing a band across the black splash. */
+/* Resting size of the logo: 0.72 of 256px, inside the 336px square. */
+.splash-upload,
 .splash-logo-shine {
   position: absolute;
   left: 50%;
   top: 50%;
-  z-index: 2;
+  width: calc(100% * 184.32 / 336);
+  height: calc(100% * 184.32 / 336);
   transform: translate(-50%, -50%);
-  overflow: hidden;
   pointer-events: none;
+}
+
+.splash-upload {
+  object-fit: contain;
+}
+
+@keyframes splash-still-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Shine overlay for the resting logo while the app is still booting.
+   The layer is masked by the logo SVG itself, so the sweep only paints on
+   actual logo pixels instead of drawing a band across the black splash. */
+.splash-logo-shine {
+  z-index: 2;
+  overflow: hidden;
   opacity: 0;
   transition: opacity 240ms ease-out;
   mask-repeat: no-repeat;

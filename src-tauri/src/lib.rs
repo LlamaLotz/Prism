@@ -3714,10 +3714,9 @@ async fn record_note_version(
     content: String,
 ) -> Result<Option<i64>, String> {
     let _writing = crate::offload::writing();
-    // Version recording reconstructs the latest content (applying every delta)
-    // and runs a Myers diff — on a large formatted note that's a real CPU
-    // spike, so it must not run on the main thread (it froze the UI on the
-    // Format button).
+    // Version recording rebuilds the latest content and runs a diff — on a large
+    // formatted note that's a real CPU spike, so it must not run on the main
+    // thread (it froze the UI on the Format button).
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db::init_db(&app_handle)?;
         db::history::record_note_version(&conn, &note_path, &content)
@@ -3731,41 +3730,25 @@ async fn reconstruct_note_version(
     app_handle: tauri::AppHandle,
     note_path: String,
     target_delta_id: Option<i64>,
-) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let conn = db::init_db(&app_handle)?;
-        db::history::reconstruct_note_version(&conn, &note_path, target_delta_id)
+    current: Option<String>,
+) -> Result<db::history::VersionText, String> {
+    crate::offload::read(move || {
+        let conn = db::read_db(&app_handle)?;
+        db::history::version_text(&conn, &note_path, target_delta_id, current.as_deref())
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn get_note_history(
     app_handle: tauri::AppHandle,
     note_path: String,
-) -> Result<Option<db::history::NoteVersionHistory>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let conn = db::init_db(&app_handle)?;
-        db::history::get_note_history(&conn, &note_path)
+) -> Result<Vec<db::history::VersionInfo>, String> {
+    crate::offload::read(move || {
+        let conn = db::read_db(&app_handle)?;
+        db::history::list_versions(&conn, &note_path)
     })
     .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn get_all_reconstructed_versions(
-    app_handle: tauri::AppHandle,
-    note_path: String,
-) -> Result<Vec<db::history::ReconstructedVersion>, String> {
-    // Reconstructing a long history replays every delta patch — move it off
-    // the main thread too.
-    tauri::async_runtime::spawn_blocking(move || {
-        let conn = db::init_db(&app_handle)?;
-        db::history::get_all_reconstructed_versions(&conn, &note_path)
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 // --- Runtime config bridge --------------------------------------------------
@@ -4297,7 +4280,6 @@ pub fn run() {
             record_note_version,
             reconstruct_note_version,
             get_note_history,
-            get_all_reconstructed_versions,
             get_runtime_config,
             save_runtime_config,
             get_ingestion_engine_status,
@@ -4318,6 +4300,7 @@ pub fn run() {
             knowledge::research::research_add_sources,
             knowledge::research::notes::research_create_notes,
             knowledge::research::research_add_url,
+            knowledge::research::notes::research_add_url_note,
             knowledge::research::research_preview,
             knowledge::research::research_list,
             knowledge::research::research_delete,

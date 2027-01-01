@@ -80,6 +80,28 @@ export async function writeNote(path: string, content: string): Promise<void> {
   try { await saving; } finally { if (saves.get(job.path) === saving) saves.delete(job.path); }
 }
 
+/** The disk text of a note and the revision a guarded rewrite expects. */
+export async function readForRewrite(path: string): Promise<{ content: string; revision: string }> {
+  const content = await readDisk(path);
+  return { content, revision: revisions.get(path)! };
+}
+
+/**
+ * Replaces the text of a note only if the file is still at `revision`. Saves
+ * queued meanwhile run after it; false when one was already waiting.
+ */
+export async function rewriteNote(path: string, revision: string, content: string): Promise<boolean> {
+  if (saves.has(path) || unsaved.has(unsavedKey(path)) || held.has(path) || moving.has(path)) return false;
+  const saving = writeStreamed(path, content, new Blob([content]).size, revision);
+  saves.set(path, saving);
+  try {
+    await saving;
+    return true;
+  } finally {
+    if (saves.get(path) === saving) saves.delete(path);
+  }
+}
+
 async function writeText(path: string, content: string): Promise<void> {
     const size = new Blob([content]).size;
     if (size > MAX_NOTE_BYTES) throw new Error('NOTE_TOO_LARGE: Notes are limited to 50 MiB. Your unsaved edits remain in the editor.');
@@ -92,6 +114,10 @@ async function writeText(path: string, content: string): Promise<void> {
     }
     const expectedRevision = revisions.get(path);
     if (!expectedRevision) throw new Error('CONFLICT: Reload this note before saving a large document.');
+    await writeStreamed(path, content, size, expectedRevision);
+}
+
+async function writeStreamed(path: string, content: string, size: number, expectedRevision: string): Promise<void> {
     const id = await invoke<string>('begin_note_save', { path, expectedRevision });
     try {
       let offset = 0;

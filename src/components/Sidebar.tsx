@@ -101,7 +101,7 @@ interface SidebarProps {
   onShowTagInGraph?: (tag: string) => void;
   /** Opens graph view spotlighting the matching notes for a plain-text search. */
   onShowSearchInGraph?: (query: string) => void;
-  /** Opens the Notebook Research panel from the top toolbar (Discover / Deep Research). */
+  /** Opens Research from the top toolbar (Quick / Deep). */
   onResearch?: (depth: 'discover' | 'deep') => void;
   /** Notebook source chooser: checkboxes beside every note/folder. */
   sourceChooserMode?: boolean;
@@ -1615,6 +1615,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     role="menuitem"
                     onClick={() => {
                       setResearchMenuOpen(false);
+                      // The popup returns the focus to the button.
+                      researchMenuRef.current?.querySelector('button')?.focus();
                       onResearch?.('discover');
                     }}
                     className="w-full min-h-[32px] flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-[var(--nb-secondary)] transition-colors"
@@ -1627,6 +1629,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     role="menuitem"
                     onClick={() => {
                       setResearchMenuOpen(false);
+                      researchMenuRef.current?.querySelector('button')?.focus();
                       onResearch?.('deep');
                     }}
                     className="w-full min-h-[32px] flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-[var(--nb-secondary)] transition-colors"
