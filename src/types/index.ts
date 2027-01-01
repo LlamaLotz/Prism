@@ -381,6 +381,9 @@ export interface EmbeddingProgress {
   totalNotes: number;
   failedNotes: number;
   reason: string | null;
+  /** Sections of the note under way; present only while a long note is embedded. */
+  noteSectionsDone?: number;
+  noteSectionsTotal?: number;
 }
 
 export type VaultTreeResyncReason = 'bulk' | 'overflow' | 'topic-rename';

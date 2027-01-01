@@ -628,3 +628,37 @@ fn a_note_that_met_a_busy_database_is_retried_after_the_run_starts_again() {
     host.busy_checks.set(2);
     assert_eq!(run_patiently(conn, &setup.vault, &host).unwrap(), 3);
 }
+
+#[test]
+fn a_long_note_tells_its_sections_and_takes_them_back_when_done() {
+    let setup = Setup::new();
+    let conn = &setup.db.conn;
+    setup.note("long", 10, Some("text"));
+    let told: std::rc::Rc<RefCell<Vec<Option<(u64, u64)>>>> = Default::default();
+    let heard = told.clone();
+    let vault = setup.vault.clone();
+    let mut host = Fake::new(conn);
+    host.on = Some(Box::new(move |name: &str| {
+        if name != "long" {
+            return;
+        }
+        let sent = Cell::new(None);
+        let mut say = |done, total| {
+            let live = note_section(&vault, done, total, &sent);
+            heard.borrow_mut().push(live.map(|p| (p.note_sections_done.unwrap(), p.note_sections_total.unwrap())));
+        };
+        say(0, FEW_SECTIONS);
+        say(0, 40);
+        // Too soon to send again, but kept for whoever asks.
+        say(1, 40);
+        assert_eq!(running().lock().unwrap()[&vault].note_sections_done, Some(1));
+        std::thread::sleep(EMIT_EVERY);
+        say(2, 40);
+    }));
+    run(conn, &setup.vault, &host).unwrap();
+    assert_eq!(*told.borrow(), [None, Some((0, 40)), None, Some((2, 40))]);
+    let end = last(&host);
+    assert_eq!((end.note_sections_done, end.note_sections_total), (None, None));
+    let sent = serde_json::to_value(&end).unwrap();
+    assert!(sent.get("noteSectionsTotal").is_none());
+}

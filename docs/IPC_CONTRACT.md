@@ -3084,6 +3084,7 @@ interface NoteTitleMatch {
 - `state`: `"idle" | "running" | "paused" | "unavailable"`.
 - `embeddedNotes` / `totalNotes` / `failedNotes`: non-negative counts for the active vault.
 - `reason`: `null` unless progress is paused or unavailable, in which case a human-readable explanation.
+- `noteSectionsDone` / `noteSectionsTotal`: optional, present only while the background run embeds a note with more than 5 sections to embed; absent otherwise.
 - Errors: `STORAGE_ERROR: …`
 - TypeScript:
 
@@ -3096,6 +3097,8 @@ interface EmbeddingProgress {
   totalNotes: number;
   failedNotes: number;
   reason: string | null;
+  noteSectionsDone?: number;
+  noteSectionsTotal?: number;
 }
 ```
 

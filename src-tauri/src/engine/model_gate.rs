@@ -119,7 +119,8 @@ impl ModelGate {
     }
 }
 
-type Between = Rc<dyn Fn() -> Result<(), String>>;
+/// Hears how many of the inputs of one call are done, and how many there are.
+type Between = Rc<dyn Fn(usize, usize) -> Result<(), String>>;
 
 thread_local! {
     static BACKGROUND: RefCell<Option<Between>> = const { RefCell::new(None) };
@@ -128,7 +129,7 @@ thread_local! {
 /// Runs `work` as background work: its model runs wait for everyone else's,
 /// and `between` runs before each.
 pub fn in_background<T>(
-    between: impl Fn() -> Result<(), String> + 'static,
+    between: impl Fn(usize, usize) -> Result<(), String> + 'static,
     work: impl FnOnce() -> T,
 ) -> T {
     struct Restore(Option<Between>);
@@ -304,7 +305,7 @@ mod tests {
     #[test]
     fn background_work_is_marked_only_while_it_runs() {
         assert!(background().is_none());
-        in_background(|| Ok(()), || assert!(background().is_some()));
+        in_background(|_, _| Ok(()), || assert!(background().is_some()));
         assert!(background().is_none());
     }
 }
