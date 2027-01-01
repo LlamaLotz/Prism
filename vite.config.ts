@@ -26,8 +26,28 @@ const pdfAssets = () => ({
   },
 });
 
+// The app is imported only after the splash's first frame; fetch its files at once.
+const preloadApp = () => ({
+  name: 'prism-preload-app',
+  transformIndexHtml: {
+    order: 'post' as const,
+    handler(html: string, { bundle }: any) {
+      const chunks: any = bundle ?? {};
+      const app = Object.values<any>(chunks).find((file) => file.facadeModuleId?.endsWith('/src/appRoot.tsx'));
+      if (!app) return html;
+      const tags = [app.fileName, ...app.imports]
+        .filter((file: string) => !html.includes(file))
+        .map((file: string) => ({ tag: 'link', attrs: { rel: 'modulepreload', crossorigin: true, href: `/${file}` }, injectTo: 'head' }));
+      for (const file of app.viteMetadata?.importedCss ?? []) {
+        tags.push({ tag: 'link', attrs: { rel: 'preload', as: 'style', crossorigin: true, href: `/${file}` } as any, injectTo: 'head' });
+      }
+      return { html, tags };
+    },
+  },
+});
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), pdfAssets()],
+  plugins: [react(), tailwindcss(), pdfAssets(), preloadApp()],
   resolve: {
     alias: {
       '@': path.resolve(import.meta.dirname, './src'),
@@ -45,6 +65,15 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    rolldownOptions: {
+      output: {
+        // The app's styles stay one file: split over several, their order in the
+        // page, and so the cascade, would follow how the scripts happen to be cut.
+        codeSplitting: {
+          groups: [{ name: 'app', test: /^(?!.*(SplashScreen|backdrop|pdf-text-layer)\.css).*\.css$/ }],
+        },
+      },
+    },
   },
   server: {
     // PRISM_DEV_PORT lets a machine that already serves something on 5173

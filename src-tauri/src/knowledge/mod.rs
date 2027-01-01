@@ -1799,34 +1799,6 @@ pub fn emit(
     )
     .map_err(|e| e.to_string())
 }
-#[tauri::command]
-pub async fn knowledge_snapshot(
-    app: tauri::AppHandle,
-) -> Result<serde_json::Value, String> {
-    crate::offload::read(move || knowledge_snapshot_blocking(app)).await
-}
-
-fn knowledge_snapshot_blocking(
-    app: tauri::AppHandle,
-) -> Result<serde_json::Value, String> {
-    let s = current(&app)?;
-    let c = crate::db::init_db(&app)?;
-    let revision: i64 = c
-        .query_row(
-            "SELECT revision FROM knowledge_vaults WHERE id=?1",
-            [&s.vault_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    let sequence: i64 = c
-        .query_row(
-            "SELECT coalesce(max(sequence),0) FROM knowledge_events WHERE vault_id=?1",
-            [&s.vault_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({"scope":s,"revision":revision,"sequence":sequence}))
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2164,73 +2136,6 @@ pub fn validate_path(app: &tauri::AppHandle, path: &Path) -> Result<(), String> 
     crate::purge::check_not_deleting(path)
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KnowledgeBlock {
-    pub id: String,
-    pub note_id: String,
-    pub text: String,
-    pub kind: String,
-    pub heading_path: serde_json::Value,
-    pub anchor: Option<String>,
-    pub hash: String,
-    pub ordinal: i64,
-    pub start_line: i64,
-    pub end_line: i64,
-    pub source_id: Option<String>,
-    pub source_page: Option<i64>,
-    pub source_bbox: Option<String>,
-    pub updated_at: i64,
-}
-#[tauri::command]
-pub async fn get_knowledge_blocks(
-    app: tauri::AppHandle,
-    note_id: String,
-    offset: usize,
-    limit: usize,
-) -> Result<Vec<KnowledgeBlock>, String> {
-    crate::offload::read(move || get_knowledge_blocks_blocking(app, note_id, offset, limit)).await
-}
-
-fn get_knowledge_blocks_blocking(
-    app: tauri::AppHandle,
-    note_id: String,
-    offset: usize,
-    limit: usize,
-) -> Result<Vec<KnowledgeBlock>, String> {
-    let scope = current(&app)?;
-    let c = crate::db::init_db(&app)?;
-    let mut st=c.prepare("SELECT b.id,b.note_id,b.text,b.kind,b.heading_path,b.anchor,b.hash,b.ordinal,b.start_line,b.end_line,b.source_id,b.source_page,b.source_bbox,b.updated_at FROM knowledge_blocks b JOIN knowledge_notes n ON n.id=b.note_id WHERE n.vault_id=?1 AND (n.id=?2 OR n.path=?2) AND n.deleted=0 AND b.deleted=0 ORDER BY b.ordinal LIMIT ?3 OFFSET ?4").map_err(|e|e.to_string())?;
-    let rows = st
-        .query_map(
-            params![
-                scope.vault_id,
-                note_id,
-                limit.clamp(1, 100) as i64,
-                offset as i64
-            ],
-            |r| {
-                Ok(KnowledgeBlock {
-                    id: r.get(0)?,
-                    note_id: r.get(1)?,
-                    text: r.get(2)?,
-                    kind: r.get(3)?,
-                    heading_path: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
-                    anchor: r.get(5)?,
-                    hash: r.get(6)?,
-                    ordinal: r.get(7)?,
-                    start_line: r.get(8)?,
-                    end_line: r.get(9)?,
-                    source_id: r.get(10)?,
-                    source_page: r.get(11)?,
-                    source_bbox: r.get(12)?,
-                    updated_at: r.get(13)?,
-                })
-            },
-        )
-        .map_err(|e| e.to_string())?;
-    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
-}
 #[cfg(test)]
 mod incremental_tests {
     use super::*;

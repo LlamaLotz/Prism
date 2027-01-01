@@ -818,7 +818,7 @@ const TextField: React.FC<{
 const SelectField: React.FC<{
   value: string;
   onChange: (v: string) => void;
-  options: { value: string; label: string }[];
+  options: { value: string; label: string; disabled?: boolean }[];
   ariaLabel?: string;
   disabled?: boolean;
   className?: string;
@@ -848,7 +848,7 @@ const SelectField: React.FC<{
       }
     >
       {options.map((option) => (
-        <option key={option.value} value={option.value}>
+        <option key={option.value} value={option.value} disabled={option.disabled}>
           {option.label}
         </option>
       ))}
@@ -1599,7 +1599,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       onChange={(value) => patch('ingestionEngine', value as AppSettings['ingestionEngine'])}
                       options={[
                         { value: 'python', label: 'Python (stable)' },
-                        { value: 'rust', label: 'Rust (experimental)' },
+                        // A stored choice of Rust stays selectable.
+                        engineStatus && !engineStatus.rustAvailable && draft.ingestionEngine !== 'rust'
+                          ? { value: 'rust', label: 'Rust (not included in this version)', disabled: true }
+                          : { value: 'rust', label: 'Rust (experimental)' },
                       ]}
                       ariaLabel="Ingestion engine"
                       themeStyle={draft.appearance.themeStyle}
@@ -2821,7 +2824,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         patchNested('linking', { ...draft.linking, embeddingThreads: v })
                       }
                       min={1}
-                      max={32}
+                      max={8}
                       suffix="threads"
                     />
                   </Field>
@@ -3016,15 +3019,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="settings-savebar shrink-0 px-8 py-4 border-t border-slate-900 bg-slate-950/60 flex items-center justify-between">
-          <div className="settings-savebar-hint text-xs text-slate-600 flex items-center gap-1.5">
-            {section === 'linking' && (
-              <>
-                <RotateCw className="w-3 h-3" />
-                Embedding threads apply on next launch.
-              </>
-            )}
-          </div>
+        <div className="settings-savebar shrink-0 px-8 py-4 border-t border-slate-900 bg-slate-950/60 flex items-center justify-end">
           <div className="settings-savebar-actions flex gap-2 items-center">
             <ActionButton
               onClick={requestClose}
