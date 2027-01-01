@@ -266,6 +266,7 @@ const settings = {
     liquidGlassOpacity: 0.93,
     glossEffects: query.get('effects') || 'balanced',
     backgroundEnvironment: query.get('bg') || 'none',
+    graphBackdrop: query.get('graphbackdrop') || undefined,
     // 'notebook' composes the library; any other page composes the AI sidebar
     // (App hides the sidebar on the Notebook page, which owns its own chat).
     startupView: query.get('view') || 'notebook',

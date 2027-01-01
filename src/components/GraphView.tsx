@@ -1,4 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { GraphBackdrop2D } from './graph/GraphBackdrop2D';
+import type { BackdropLook } from './backdrop/scenes';
+import { registerAmbient } from '../lib/ambient';
 import * as d3 from 'd3';
 import { NoteFile, GraphNode, GraphLink } from '../types';
 import { limitInteractiveGraph, MAX_INTERACTIVE_FORCE_NODES, type GraphHighScaleInfo } from '../utils/graphScale';
@@ -124,6 +127,10 @@ interface GraphViewProps {
   focusOverlay?: React.ReactNode;
   /** Retrieval-trace layer rendered above the canvas by the container. */
   traceOverlay?: React.ReactNode;
+  /** An AI trace is still arriving; its marks move only until it ends. */
+  traceRunning?: boolean;
+  /** Scene behind the graph, fixed to the pane; null or absent draws nothing. */
+  backdrop?: BackdropLook | null;
   /** Trace glow applied to the real graph nodes and links. */
   traceGlow?: TraceGlow | null;
   /** Receives a screen-space projector for trace block satellites. */
@@ -154,6 +161,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
   onClearTrace,
   focusOverlay,
   traceOverlay,
+  traceRunning = false,
+  backdrop = null,
   traceGlow,
   traceProjectorRef,
   buildNodeContextMenu,
@@ -1205,6 +1214,28 @@ export const GraphView: React.FC<GraphViewProps> = ({
     ringRafRef.current = requestAnimationFrame(step);
   }, [focus]);
 
+  // The trace's CSS animations run only while the shared scheduler is drawing
+  // decorative frames, so they stop at rest and without the window's focus.
+  const traced = !!traceGlow;
+  useEffect(() => {
+    const pane = containerRef.current;
+    if (!pane || !traced) return;
+    let still: ReturnType<typeof setTimeout> | undefined;
+    const ambient = registerAmbient({
+      frame: () => {
+        pane.dataset.graphMoving = 'true';
+        clearTimeout(still);
+        still = setTimeout(() => delete pane.dataset.graphMoving, 250);
+      },
+      isVisible: () => pane.clientWidth > 0,
+    });
+    return () => {
+      ambient.dispose();
+      clearTimeout(still);
+      delete pane.dataset.graphMoving;
+    };
+  }, [traced]);
+
   // Header Manual Reset Button
   // If the OS preference is switched on while a layout is still settling,
   // freeze it rather than making the user wait out the animation.
@@ -1498,8 +1529,10 @@ export const GraphView: React.FC<GraphViewProps> = ({
       </div>
 
       {/* SVG Container — fills remaining space beneath the header. */}
-      <div ref={containerRef} className="graph-canvas flex-1 overflow-hidden relative w-full h-full" title="Drag to arrange • Scroll to zoom">
-        <svg ref={svgRef} className="w-full h-full block" />
+      <div ref={containerRef}
+        data-trace-running={traceRunning} className="graph-canvas flex-1 overflow-hidden relative w-full h-full" title="Drag to arrange • Scroll to zoom">
+        {backdrop && <GraphBackdrop2D look={backdrop} />}
+        <svg ref={svgRef} className="relative w-full h-full block" />
         {preparing > 0 && (
           <GraphStatus data-graph-preparing>Arranging {preparing.toLocaleString()} nodes…</GraphStatus>
         )}

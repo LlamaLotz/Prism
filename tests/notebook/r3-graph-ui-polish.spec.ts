@@ -808,7 +808,7 @@ const pixelLuminance = (rgb: number[]) => 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.
 
 const openRegular3DGraph = async (page: Page, variant?: 'pure-black') => {
   const variantParam = variant ? `&variant=${variant}` : '';
-  await page.goto(`${appUrl}?view=graph&theme=industrial&mode=dark${variantParam}&graph3d=regular`);
+  await page.goto(`${appUrl}?view=graph&theme=industrial&mode=dark${variantParam}&graph3d=regular&graphbackdrop=none`);
   await waitSettled(page);
   const canvasHost = page.locator('[data-region="graph"] .graph-canvas');
   await expect(canvasHost).toBeVisible({ timeout: 30000 });
