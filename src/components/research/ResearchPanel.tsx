@@ -37,6 +37,14 @@ export interface ResearchPanelProps {
   onVaultChanged?: () => void;
   /** Opens the AI settings, where the research settings are too. */
   onOpenSettings?: () => void;
+  /** The popup outside a notebook: results are saved as notes in the vault. */
+  vault?: boolean;
+  /** False while the panel is kept mounted but off screen. */
+  visible?: boolean;
+  /** A Research button pressed again: it may only change the depth. */
+  depthRequest?: { depth: ResearchDepth; key: number } | null;
+  /** Opens a saved note (vault popup). */
+  onOpenNote?: (path: string) => void;
 }
 
 const DEPTHS: Array<[ResearchDepth, string]> = [['discover', 'Quick'], ['deep', 'Deep']];
@@ -70,6 +78,10 @@ export function ResearchPanel({
   onAdded,
   onVaultChanged,
   onOpenSettings,
+  vault = false,
+  visible = true,
+  depthRequest,
+  onOpenNote,
 }: ResearchPanelProps) {
   const dialogs = useDialog();
   const [topic, setTopic] = useState(initialQuery);
@@ -86,12 +98,14 @@ export function ResearchPanel({
   const [savingNotebook, setSavingNotebook] = useState(false);
   const [savingNotes, setSavingNotes] = useState(false);
   const [notebookSaved, setNotebookSaved] = useState<Record<string, Set<string>>>({});
+  // What is already in the vault, per research, so nothing is saved twice.
   const [notesSaved, setNotesSaved] = useState<Set<string>>(() => new Set());
-  const [report, setReport] = useState<string | null>(null);
+  const [reports, setReports] = useState<Record<string, string>>({});
   const [savingReport, setSavingReport] = useState(false);
   const [listOpen, setListOpen] = useState(false);
   const [focusSource, setFocusSource] = useState<{ key: string; at: number } | null>(null);
-  const [notice, setNotice] = useState('');
+  const [{ text: notice, path: noticePath }, setNote] = useState({ text: '', path: '' });
+  const setNotice = (text: string, path = '') => setNote({ text, path });
   const [error, setError] = useState('');
   const [preview, setPreview] = useState<ResearchPreview | null>(null);
   const [approvals, setApprovals] = useState<CloudApproval[]>([]);
@@ -133,25 +147,26 @@ export function ResearchPanel({
   // so RuntimeActivity does not open a duplicate global modal.
   const approvalKey = approvals.map((entry) => entry.id).join('|');
   useEffect(() => {
-    const ids = approvalKey ? approvalKey.split('|') : [];
+    // Off screen, the app-wide approval dialog has to ask instead.
+    const ids = visible && approvalKey ? approvalKey.split('|') : [];
     ids.forEach((id) => claimInlineApproval(id));
     return () => { ids.forEach((id) => releaseInlineApproval(id)); };
-  }, [approvalKey]);
+  }, [approvalKey, visible]);
 
   // Expose open/close to the app controller while mounted.
   useEffect(() => {
+    // The popup stays mounted when closed and must not take the notebook's place.
+    if (vault) return;
     return appController.registerPanel('research', {
       open: () => { /* Research is already open when this panel is mounted. */ },
       close: () => onClose?.(),
       isOpen: () => true,
     });
-  }, [onClose]);
+  }, [onClose, vault]);
 
   const resetResults = () => {
     setSelected(new Set());
     setNotebookSaved({});
-    setNotesSaved(new Set());
-    setReport(null);
     setListOpen(false);
     setFocusSource(null);
     setNotice('');
@@ -211,9 +226,11 @@ export function ResearchPanel({
     const query = text.trim();
     if (!query || running) return;
     if (!vaultPath) { setError('Open a vault before starting research.'); return; }
-    if (!includeWeb && !useSources) { setError('Turn on Web or My notebook sources in the Sources menu.'); return; }
-    const targetCollection = collectionId || destination || undefined;
-    if (useSources && !targetCollection) { setError('Choose a notebook to use your selected sources.'); return; }
+    const web = vault || includeWeb;
+    const own = !vault && useSources;
+    if (!web && !own) { setError('Turn on Web or My notebook sources in the Sources menu.'); return; }
+    const targetCollection = vault ? undefined : collectionId || destination || undefined;
+    if (own && !targetCollection) { setError('Choose a notebook to use your selected sources.'); return; }
     unwatch();
     const token = ++runToken.current;
     const previous = session;
@@ -221,7 +238,7 @@ export function ResearchPanel({
     resetResults();
     setTopic(query);
     setThread(followUpOf ? [...thread, followUpOf] : []);
-    setSession(provisional(query, depth, includeWeb, useSources, targetCollection ?? null));
+    setSession(provisional(query, depth, web, own, targetCollection ?? null));
     focusNext.current = 'heading';
     try {
       const result = await researchRuntime.start({
@@ -229,8 +246,8 @@ export function ResearchPanel({
         ...(targetCollection ? { collectionId: targetCollection } : {}),
         query,
         depth,
-        includeWeb,
-        useSources,
+        includeWeb: web,
+        useSources: own,
         requestId: crypto.randomUUID(),
         ...(followUpOf ? { followUpOf: followUpOf.sessionId } : {}),
       });
@@ -328,18 +345,34 @@ export function ResearchPanel({
     return () => { current = false; };
   }, [asking, vaultPath]);
 
+  /** A run still going from before the panel was closed is picked up again. */
+  function pickUp() {
+    const token = runToken.current;
+    if (!vaultPath) return;
+    void researchRuntime.list(vaultPath).then((rows) => {
+      const active = Array.isArray(rows) ? rows.find((row) => isRunning(row.status)) : undefined;
+      if (active && live(token)) void openSession(active.sessionId);
+    }).catch(() => {});
+  }
+
+  const shown = useRef(visible);
+  useEffect(() => {
+    const was = shown.current;
+    shown.current = visible;
+    if (visible && !was && !session) pickUp();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible]);
+
+  useEffect(() => {
+    if (depthRequest && !session) setDepth(depthRequest.depth);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [depthRequest?.key]);
+
   useEffect(() => {
     if (started.current) return;
     started.current = true;
     if (autoStart && initialQuery.trim()) { void start(initialQuery); return; }
-    // A run still going from before the panel was closed is picked up again.
-    const token = runToken.current;
-    if (vaultPath) {
-      void researchRuntime.list(vaultPath).then((rows) => {
-        const active = Array.isArray(rows) ? rows.find((row) => isRunning(row.status)) : undefined;
-        if (active && live(token)) void openSession(active.sessionId);
-      }).catch(() => {});
-    }
+    pickUp();
     // The panel is mounted per run; only the first mount should dispatch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -391,9 +424,12 @@ export function ResearchPanel({
   }, [rows]);
 
   const candidates = rows ?? [];
+  const sessionId = session?.sessionId ?? '';
+  const savedKey = (key: string) => `${sessionId} ${key}`;
+  const report = reports[sessionId] ?? null;
   const chosen = candidates.filter((row) => selected.has(row.key) && !row.duplicateOf).map((row) => row.key);
   const notebookKeys = chosen.filter((key) => !notebookSaved[destination]?.has(key));
-  const noteKeys = chosen.filter((key) => !notesSaved.has(key));
+  const noteKeys = chosen.filter((key) => !notesSaved.has(savedKey(key)));
 
   async function saveToNotebook() {
     const target = destination;
@@ -424,8 +460,8 @@ export function ResearchPanel({
     try {
       const result = await researchRuntime.createNotes(vaultPath, keys, localTimestamp());
       if (!alive.current) return;
-      setNotesSaved((current) => new Set([...current, ...keys]));
-      setNotice(`Saved ${plural(result.paths.length, 'note')} to ${result.folder}.`);
+      setNotesSaved((current) => new Set([...current, ...keys.map(savedKey)]));
+      setNotice(`Saved ${plural(result.paths.length, 'note')} to ${result.folder}.`, result.paths[0]);
       onVaultChanged?.();
     } catch (e) {
       if (alive.current) setError(`Could not save notes. ${errorDetail(e)}`.trim());
@@ -449,7 +485,7 @@ export function ResearchPanel({
     try {
       const result = await researchRuntime.saveReport(vaultPath, session.sessionId);
       if (!alive.current) return;
-      setReport(result.path);
+      setReports((current) => ({ ...current, [session.sessionId]: result.path }));
       onVaultChanged?.();
     } catch (e) {
       if (alive.current) setError(`Could not save the note. ${errorDetail(e)}`.trim());
@@ -463,12 +499,20 @@ export function ResearchPanel({
     const target = collectionId || destination;
     if (!url) { setError('Enter a URL to add.'); return; }
     if (!/^https?:\/\//i.test(url)) { setError('Enter a valid http(s) URL.'); return; }
-    if (!target) { setError('Choose a notebook before adding a URL.'); return; }
+    if (!vault && !target) { setError('Choose a notebook before adding a URL.'); return; }
     setAddingUrl(true);
     setError('');
     setNotice('');
     try {
-      const collection = await researchRuntime.addUrl(vaultPath, target, url);
+      if (vault) {
+        const saved = await researchRuntime.addUrlNote(vaultPath, url);
+        if (!alive.current) return;
+        setUrlInput('');
+        setNotice(saved.existing ? `This page is already saved as ${saved.path}.` : `Saved the page to ${saved.path}.`, saved.path);
+        if (!saved.existing) onVaultChanged?.();
+        return;
+      }
+      const collection = await researchRuntime.addUrl(vaultPath, target!, url);
       if (!alive.current) return;
       setUrlInput('');
       setNotice(`Added ${url} to “${collection.title}”.`);
@@ -564,6 +608,11 @@ export function ResearchPanel({
   const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
   const offlineHint = offline ? 'You are offline. Connect to the internet and try again. ' : '';
 
+  const noticeLine = notice && <p className="research-message" role="status">
+    {notice}
+    {noticePath && onOpenNote && <button type="button" className="research-link" onClick={() => onOpenNote(noticePath)}>Open note</button>}
+  </p>;
+
   function runView(current: Session) {
     const { found, sites } = counts(current);
     const finished = !running;
@@ -575,16 +624,18 @@ export function ResearchPanel({
       finished && current.stats.read ? `${plural(current.stats.read, 'page')} read in full` : '',
       finished && current.stats.seconds ? `${Math.round(current.stats.seconds)} s` : '',
     ].filter(Boolean).join(' · ');
+    const saveNotesButton = <PrismButton type="button" className={vault ? 'research-primary' : undefined} onClick={() => void saveAsNotes()} disabled={!noteKeys.length || savingNotes}>Save as notes</PrismButton>;
     const actions = chosen.length > 0 && <div className="research-selection" role="group" aria-label="Selected sources">
       <span>{chosen.length} selected</span>
-      {collections && collections.length > 0 && <label>Save to notebook
+      {vault && saveNotesButton}
+      {collections && collections.length > 0 && <label>{vault ? 'Notebook' : 'Save to notebook'}
         <select value={destination} onChange={(event) => setDestination(event.target.value)} disabled={savingNotebook}>
           <option value="">Select notebook</option>
           {collections.map((collection) => <option key={collection.id} value={collection.id}>{collection.title}</option>)}
         </select>
       </label>}
       <PrismButton type="button" onClick={() => void saveToNotebook()} disabled={!notebookKeys.length || !destination || savingNotebook}>Save to notebook</PrismButton>
-      <PrismButton type="button" onClick={() => void saveAsNotes()} disabled={!noteKeys.length || savingNotes}>Save as notes</PrismButton>
+      {!vault && saveNotesButton}
       <PrismButton type="button" onClick={() => setSelected(new Set())}>Clear</PrismButton>
       {collections && !collections.length && <small>Create a notebook to keep sources there, or save them as notes.</small>}
     </div>;
@@ -622,8 +673,8 @@ export function ResearchPanel({
         <div className="research-row">{askAgain('Run again')}</div>
       </div>}
       {current.status === 'done' && !hasSources && !current.answer && <div className="research-message" role="status">
-        <p>{offlineHint}No sources found. Try a broader question, or turn on Web in the Sources menu.</p>
-        <div className="research-row">{askAgain('Try again')}{sourcesMenu}</div>
+        <p>{offlineHint}No sources found. Try a broader question{vault ? '.' : ', or turn on Web in the Sources menu.'}</p>
+        <div className="research-row">{askAgain('Try again')}{!vault && sourcesMenu}</div>
       </div>}
 
       <ResearchSources
@@ -641,7 +692,7 @@ export function ResearchPanel({
         onPreview={previewRow}
         actions={actions}
       />
-      {notice && <p className="research-message" role="status">{notice}</p>}
+      {noticeLine}
 
       {current.answer && <ResearchAnswer
         answer={current.answer}
@@ -665,10 +716,10 @@ export function ResearchPanel({
 
       {finished && current.answer && <div className="research-row">
         <PrismButton type="button" onClick={() => void copyAnswer()}>Copy</PrismButton>
-        <PrismButton type="button" onClick={() => void saveReport()} disabled={savingReport || !!report}>Save as note</PrismButton>
+        <PrismButton type="button" className={vault ? 'research-primary' : undefined} onClick={() => void saveReport()} disabled={savingReport || !!report}>Save as note</PrismButton>
       </div>}
       {report && <p className="research-message" role="status">
-        Saved to {report}. <button type="button" className="research-link" onClick={() => window.dispatchEvent(new CustomEvent('prism-open-citation', { detail: { path: report } }))}>Open note</button>
+        Saved to {report}. <button type="button" className="research-link" onClick={() => onOpenNote ? onOpenNote(report) : window.dispatchEvent(new CustomEvent('prism-open-citation', { detail: { path: report } }))}>Open note</button>
       </p>}
 
       {finished && current.sessionId && <section className="research-follow" aria-label="Follow-up">
@@ -696,15 +747,15 @@ export function ResearchPanel({
       {onClose && <PrismButton type="button" onClick={onClose} aria-label="Close research">Close</PrismButton>}
     </header>
 
-    {urlOpen && <form className="research-url" onSubmit={(event) => { event.preventDefault(); void addUrl(); }} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setUrlOpen(false); } }}>
+    {urlOpen && <form className="research-url" onSubmit={(event) => { event.preventDefault(); void addUrl(); }} onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setUrlOpen(false); } }}>
       <input ref={urlField} aria-label="Source URL" placeholder="https://example.com/article" value={urlInput} disabled={addingUrl} onChange={(event) => setUrlInput(event.target.value)} />
-      <PrismButton type="button" onClick={() => void addUrl()} disabled={addingUrl || !urlInput.trim() || !(collectionId || destination)}>{addingUrl ? 'Adding URL…' : 'Add URL'}</PrismButton>
+      <PrismButton type="button" onClick={() => void addUrl()} disabled={addingUrl || !urlInput.trim() || !(vault || collectionId || destination)}>{addingUrl ? 'Adding URL…' : 'Add URL'}</PrismButton>
       <PrismButton type="button" onClick={() => setUrlOpen(false)}>Done</PrismButton>
-      {!(collectionId || destination) && <small>Create a notebook to add pages to it.</small>}
+      {vault ? <small>The page is saved as a note in your vault.</small> : !(collectionId || destination) && <small>Create a notebook to add pages to it.</small>}
     </form>}
 
     {error && <p className="research-message research-message--error" role="alert">{error}</p>}
-    {!session && notice && <p className="research-message" role="status">{notice}</p>}
+    {!session && noticeLine}
 
     {session ? runView(session) : <>
       <div className="research-ask">
@@ -719,7 +770,7 @@ export function ResearchPanel({
         />
         <div className="research-ask__controls">
           {depthChoice}
-          {sourcesMenu}
+          {!vault && sourcesMenu}
           <PrismButton type="button" className="research-ask__go" onClick={() => void start(topic)} disabled={!topic.trim() || !vaultPath}>Research</PrismButton>
         </div>
       </div>

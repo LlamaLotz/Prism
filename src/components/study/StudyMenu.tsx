@@ -150,7 +150,8 @@ export function StudyMenu({
         >
           {children}
         </div>,
-        document.body,
+        // Outside a modal dialog the menu would be hidden behind it.
+        rootRef.current?.closest('dialog') ?? document.body,
       )}
     </details>
   );

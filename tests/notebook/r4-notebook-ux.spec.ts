@@ -218,20 +218,18 @@ test.describe('Wave 2 notebook UX', () => {
     await expect(menu).toHaveCount(0);
   });
 
-  test('Sidebar Research from another view opens the Research panel targeting the notebook', async ({ page }) => {
+  test('Sidebar Research from another view opens the Research popup and stays on that view', async ({ page }) => {
     test.setTimeout(120000);
     await bootApp(page, '?view=editor&source-chooser&theme=industrial&mode=dark');
     await expect(page.locator('.sidebar')).toBeVisible();
     await waitForAppRevealed(page);
     await page.locator('.sidebar').getByRole('button', { name: 'Research', exact: true }).click();
     await page.getByRole('menu', { name: 'Research options' }).getByRole('menuitem', { name: 'Deep research', exact: true }).click();
-    await expect(page.locator('.study-workspace')).toBeVisible({ timeout: 15000 });
-    const panel = page.getByRole('region', { name: 'Research' });
-    await expect(panel).toBeVisible();
+    const panel = page.getByRole('dialog', { name: 'Research', exact: true });
+    await expect(panel).toBeVisible({ timeout: 15000 });
     await expect(panel.getByRole('radio', { name: 'Deep', exact: true })).toBeChecked();
-    await expect(page.locator('[data-notebook-sources]')).toContainText('Learning across disciplines');
-    await expect(page.locator('[data-panel="chat"]')).toBeVisible();
-    await expect(page.locator('[data-panel="tools"]')).toBeVisible();
+    await expect(page.locator('[data-workspace-pane="editor"]')).toBeVisible();
+    await expect(page.locator('.study-workspace')).toHaveCount(0);
   });
 
   test('right-click Add to Notebook submenu lists all notebooks, scrolls inside the viewport and toggles membership', async ({ page }) => {

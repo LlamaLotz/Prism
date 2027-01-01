@@ -406,6 +406,142 @@ fn index_written(
     Ok(())
 }
 
+/// The address in the frontmatter of a source note.
+fn note_source(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path).ok()?.take(8192).read_to_end(&mut head).ok()?;
+    let head = String::from_utf8_lossy(&head);
+    let mut lines = head.lines();
+    if lines.next()? != "---" {
+        return None;
+    }
+    let value = lines
+        .take_while(|line| *line != "---")
+        .find_map(|line| line.strip_prefix("source: "))?;
+    let value = value.trim();
+    let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
+    Some(value.replace("\\\"", "\"").replace("\\\\", "\\"))
+}
+
+/// The research note already holding one of these pages, vault-relative.
+fn saved_note_for(root: &Path, urls: &[&str]) -> Option<String> {
+    let wanted: Vec<String> = urls.iter().filter_map(|url| dedupe::normalize_url(url)).collect();
+    let mut folders = vec![NOTES_ROOT.to_owned()];
+    let mut found = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(root.join(&folder)).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let relative = format!("{folder}/{name}");
+            if kind.is_dir() {
+                folders.push(relative);
+            } else if kind.is_file()
+                && name.ends_with(".md")
+                && note_source(&entry.path())
+                    .and_then(|url| dedupe::normalize_url(&url))
+                    .is_some_and(|url| wanted.contains(&url))
+            {
+                found.push(relative);
+            }
+        }
+    }
+    found.into_iter().min()
+}
+
+#[derive(Debug, Serialize)]
+pub struct UrlNote {
+    pub path: String,
+    /// The page was saved before; nothing was written.
+    pub existing: bool,
+}
+
+enum UrlPage {
+    Saved(String),
+    New(super::fetch::FetchedPage),
+}
+
+/// The page to write for `url`, or the note that already holds it.
+async fn page_to_save<F, Fut>(root: PathBuf, url: String, fetch: F) -> Result<UrlPage, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<super::fetch::FetchedPage, String>>,
+{
+    super::page_address(&url)?;
+    let wanted = url.clone();
+    let saved = crate::offload::read(move || Ok(saved_note_for(&root, &[&wanted]))).await?;
+    Ok(match saved {
+        Some(path) => UrlPage::Saved(path),
+        None => UrlPage::New(fetch(url).await?),
+    })
+}
+
+/// Writes the page into `Researched Sources`, unless a note holds it by now:
+/// an address that redirects is only known after the page was read.
+fn write_url_note(
+    root: &Path,
+    requested: &str,
+    page: &super::fetch::FetchedPage,
+) -> Result<(UrlNote, Option<(PathBuf, String)>), String> {
+    if let Some(path) = saved_note_for(root, &[requested, &page.url]) {
+        return Ok((UrlNote { path, existing: true }, None));
+    }
+    let meta = store::SourceMeta {
+        url: page.url.clone(),
+        title: page.title.clone(),
+        fetched_at: page.fetched_at,
+        content_type: page.content_type.clone(),
+        extractor: store::EXTRACTOR.into(),
+        hash: page.hash.clone(),
+    };
+    let dir = root.join(NOTES_ROOT);
+    operations::validate(root, &dir)?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stem = unique_filename(&sanitize_filename(&source_title(&meta)), &mut HashSet::new(), &dir);
+    let path = dir.join(format!("{stem}.md"));
+    operations::validate(root, &path)?;
+    let content = render_note(&meta, &page.text);
+    suppress_self_write(&path, SELF_WRITE_MASK_MS);
+    operations::atomic_write(&path, content.as_bytes(), true)?;
+    let note = UrlNote {
+        path: format!("{NOTES_ROOT}/{stem}.md"),
+        existing: false,
+    };
+    Ok((note, Some((path, content))))
+}
+
+/// Saves one web page straight into the vault, without a notebook.
+#[tauri::command]
+pub async fn research_add_url_note(
+    app: tauri::AppHandle,
+    vault_path: String,
+    url: String,
+) -> Result<UrlNote, String> {
+    let (checked, path) = (app.clone(), vault_path.clone());
+    let scope = crate::offload::read(move || crate::study::scope(&checked, &path)).await?;
+    let url = url.trim().to_owned();
+    let fetching = app.clone();
+    let page = page_to_save(scope.root, url.clone(), |url| async move {
+        super::fetch::fetch_page(&fetching, &url, &url).await
+    })
+    .await?;
+    let page = match page {
+        UrlPage::Saved(path) => return Ok(UrlNote { path, existing: true }),
+        UrlPage::New(page) => page,
+    };
+    crate::offload::write(move || {
+        let scope = crate::study::scope(&app, &vault_path)?;
+        let _lock = operations::lock()?;
+        crate::study::check(&app, &scope)?;
+        let (note, written) = write_url_note(&scope.root, &url, &page)?;
+        if let Some(written) = written {
+            index_written(&app, &scope, &[written])?;
+        }
+        Ok(note)
+    })
+    .await
+}
+
 /// One note with the question, the answer and the sources it cites.
 pub(crate) fn render_report(session: &super::ResearchSession) -> String {
     let date = retrieved_date(session.created);
@@ -684,6 +820,97 @@ mod tests {
         assert_eq!(deduped.len(), 2);
         assert_eq!(deduped[0].meta.hash, "h1");
         assert_eq!(deduped[1].meta.hash, "h3");
+    }
+
+    fn page(url: &str, title: &str) -> super::super::fetch::FetchedPage {
+        super::super::fetch::FetchedPage {
+            url: url.into(),
+            title: title.into(),
+            text: "Body of the page.".into(),
+            hash: dedupe::sha256_hex("Body of the page."),
+            content_type: "text/html".into(),
+            fetched_at: 1_700_000_000,
+        }
+    }
+
+    fn offer(root: &Path, url: &str) -> Result<UrlPage, String> {
+        tauri::async_runtime::block_on(page_to_save(root.to_path_buf(), url.into(), |url| async move {
+            super::super::fetch::read_url(&url).await
+        }))
+    }
+
+    #[test]
+    fn a_url_note_is_not_read_from_a_refused_address() {
+        let dir = tempfile::tempdir().unwrap();
+        for url in [
+            "http://127.0.0.1:8080/a",
+            "http://localhost/a",
+            "http://[::1]/a",
+            "http://192.168.1.1/admin",
+            "http://169.254.169.254/latest/meta-data",
+            "https://user:secret@93.184.216.34/a",
+            "file:///etc/passwd",
+            "not a url",
+        ] {
+            assert!(offer(dir.path(), url).is_err(), "{url}");
+        }
+        assert!(!dir.path().join(NOTES_ROOT).exists());
+    }
+
+    #[test]
+    fn a_page_is_saved_as_one_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let url = "https://example.com/article?a=\"1\"";
+        let (first, written) = write_url_note(root, url, &page(url, "An article")).unwrap();
+        assert_eq!(first.path, "Researched Sources/An article.md");
+        assert!(!first.existing);
+        let (path, content) = written.unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), content);
+        assert!(content.contains("type: source") && content.contains("Body of the page."));
+
+        // The same address again is answered without reading it.
+        let again = tauri::async_runtime::block_on(page_to_save(
+            root.to_path_buf(),
+            format!("{url}&utm_source=x"),
+            |_| async { panic!("the page is already saved") },
+        ));
+        assert!(matches!(again, Ok(UrlPage::Saved(path)) if path == first.path));
+
+        // So is an address that only turns out to be the same after a redirect.
+        let (second, written) =
+            write_url_note(root, "https://example.com/short", &page(url, "Renamed")).unwrap();
+        assert!(second.existing && written.is_none());
+        assert_eq!(second.path, first.path);
+        assert_eq!(std::fs::read_dir(root.join(NOTES_ROOT)).unwrap().count(), 1);
+
+        // Another page with the same title gets its own name.
+        let (other, _) = write_url_note(
+            root,
+            "https://example.com/other",
+            &page("https://example.com/other", "An article"),
+        )
+        .unwrap();
+        assert_eq!(other.path, "Researched Sources/An article 2.md");
+    }
+
+    #[test]
+    fn a_page_saved_with_other_sources_is_found_in_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let meta = meta(
+            "https://example.com/article",
+            "Example article",
+            &dedupe::sha256_hex("text"),
+            0,
+        );
+        store::write_cache(root, &meta, "text").unwrap();
+        let prepared = prepare_notes(root, &[store::web_key(&meta.hash)], "Batch").unwrap();
+        assert_eq!(
+            saved_note_for(root, &["https://example.com/article"]).as_ref(),
+            prepared.result.paths.first()
+        );
+        assert_eq!(saved_note_for(root, &["https://example.com/elsewhere"]), None);
     }
 
     #[test]

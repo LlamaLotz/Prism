@@ -91,6 +91,18 @@ html .research-panel button:disabled { color: var(--nb-secondary); cursor: not-a
 .research-url input { flex: 1 1 180px; }
 .research-url small { flex-basis: 100%; color: var(--nb-secondary); }
 
+/* The main action of the vault popup. */
+html .research-panel button.research-primary.research-primary[type] { color: var(--color-brand-contrast); background: var(--color-brand-500); border-color: var(--color-brand-500); font-weight: 600; }
+html .research-panel button.research-primary.research-primary[type]:hover:not(:disabled) { background: var(--color-brand-400); }
+html .research-panel button.research-primary.research-primary[type]:disabled { color: var(--nb-secondary); background: var(--nb-card); border-color: var(--nb-border); }
+
+/* Popup */
+/* One surface: the panel inside draws no frame of its own. */
+html .research-dialog .dialog-panel.research-dialog__panel { width: min(920px, 94vw); height: min(86vh, 900px); overflow-y: auto; overscroll-behavior: contain; background: linear-gradient(var(--nb-panel), var(--nb-panel)), var(--nb-canvas); border: 1px solid var(--nb-border); border-radius: var(--nb-radius); box-shadow: var(--nb-shadow); }
+html .research-dialog .research-panel { min-height: 100%; padding: 16px; background: transparent; border: 0; border-radius: 0; }
+/* Close stays in reach while long results scroll. */
+html .research-dialog .research-panel > .research-head { position: sticky; top: 0; z-index: 3; margin-block: -16px -6px; padding-block: 12px 8px; background: linear-gradient(var(--nb-panel), var(--nb-panel)), var(--nb-canvas); }
+
 /* Ask */
 .research-ask { display: grid; gap: 8px; }
 html .research-panel .research-ask textarea { width: 100%; min-height: 96px; padding: 12px; font-size: 16px; line-height: 1.5; resize: vertical; }

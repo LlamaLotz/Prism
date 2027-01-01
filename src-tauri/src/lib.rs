@@ -4300,6 +4300,7 @@ pub fn run() {
             knowledge::research::research_add_sources,
             knowledge::research::notes::research_create_notes,
             knowledge::research::research_add_url,
+            knowledge::research::notes::research_add_url_note,
             knowledge::research::research_preview,
             knowledge::research::research_list,
             knowledge::research::research_delete,
