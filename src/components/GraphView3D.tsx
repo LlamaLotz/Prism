@@ -1253,6 +1253,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     setDragging(false);
   }, []);
 
+  const handleEngineTick = useCallback(() => { engineRunningRef.current = true; }, []);
+
   const handleEngineStop = useCallback(() => {
     engineRunningRef.current = false;
     if (!pendingFrameRef.current) return;
@@ -1641,6 +1643,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     };
 
     let lastStep = 0;
+    let lastTooltipAt = 0;
     let controls: any = null;
     const onCameraChange = () => wake();
     /** Draws one frame of the force graph; true while it is still moving. */
@@ -1659,7 +1662,13 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       // Resuming runs one tick of the library at once; pausing drops the next.
       g.resumeAnimation?.();
       g.pauseAnimation?.();
-      if (hoveredNodeRef.current) updateTooltip(hoveredNodeRef.current);
+      // The tooltip follows its node a few times a second; each move of it is a
+      // React render.
+      const tooltipDue = !!hoveredNodeRef.current && now - lastTooltipAt >= 120;
+      if (tooltipDue) {
+        lastTooltipAt = now;
+        updateTooltip(hoveredNodeRef.current);
+      }
       return (
         orbit ||
         engineRunningRef.current ||
@@ -1807,7 +1816,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           onNodeDrag={beginNodeDrag} onNodeDragEnd={endNodeDrag}
           onBackgroundClick={() => { clearFocusRef.current?.(); clearTraceRef.current?.(); }}
           onEngineStop={handleEngineStop}
-          onEngineTick={() => { engineRunningRef.current = true; }}
+          onEngineTick={handleEngineTick}
           warmupTicks={prefersReducedMotion ? 160 : 0}
           cooldownTicks={prefersReducedMotion && !dragging ? 1 : Infinity}
           cooldownTime={prefersReducedMotion && !dragging ? 0 : 1200}
