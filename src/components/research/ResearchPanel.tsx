@@ -1,11 +1,22 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { Collection } from '../../services/study';
 import { claimInlineApproval, knowledge, releaseInlineApproval, type CloudApproval } from '../../services/knowledge';
 import { researchRuntime, type ResearchPreview } from '../../services/researchRuntime';
 import { appController } from '../../services/appController';
-import type { ResearchCandidate, ResearchDepth } from '../../types';
-import { CandidateCard } from './CandidateCard';
-import { PrismButton, PrismGlass, PrismInput, PrismProgress, PrismSwitch } from '../glisse';
+import { copyText } from '../../utils/clipboard';
+import type { ResearchDepth, ResearchSummary } from '../../types';
+import { PrismButton } from '../glisse';
+import { ChevronDown, MoreHorizontal, Plus, X } from '../icons';
+import { useDialog } from '../DialogProvider';
+import { StudyMenu } from '../study/StudyMenu';
+import { ResearchAnswer } from './ResearchAnswer';
+import { ResearchHistory } from './ResearchHistory';
+import { ResearchMenuItems } from './ResearchMenuItems';
+import { ResearchSources } from './ResearchSources';
+import {
+  answerWithSources, counts, errorDetail, isRunning, localTimestamp, mergeCandidates,
+  mergeSnapshot, normalizeSession, plural, statusLine, type Session,
+} from './researchModel';
 import './research.css';
 
 export interface ResearchPanelProps {
@@ -24,43 +35,26 @@ export interface ResearchPanelProps {
   onAdded?: (collection: Collection) => void | Promise<void>;
   /** Called after researched sources are written into the vault as notes. */
   onVaultChanged?: () => void;
+  /** Opens the AI settings, where the research settings are too. */
+  onOpenSettings?: () => void;
 }
 
-const PHASE_LABELS: Record<string, string> = {
-  planning: 'Planning sources',
-  searching: 'Searching',
-  reading: 'Reading pages',
-  'reading pages': 'Reading pages',
-  dedupe: 'Checking duplicates',
-  deduping: 'Checking duplicates',
-  'checking duplicates': 'Checking duplicates',
-  duplicates: 'Checking duplicates',
-  ranking: 'Ranking results',
-  scoring: 'Ranking results',
-  done: 'Done',
-  complete: 'Done',
-  completed: 'Done',
-};
+const DEPTHS: Array<[ResearchDepth, string]> = [['discover', 'Quick'], ['deep', 'Deep']];
+const NEEDS_SETTINGS = /model|provider|exa|searxng|api key|settings/i;
 
-export function phaseLabel(phase: string): string {
-  const key = String(phase ?? '').trim().toLowerCase();
-  return PHASE_LABELS[key] ?? (key ? key.replace(/[_-]+/g, ' ').replace(/^\w/, (c) => c.toUpperCase()) : '');
+/** The scrolling box the panel sits in, and whether it is scrolled to its end. */
+function scroller(from: HTMLElement | null): HTMLElement | null {
+  for (let node = from?.parentElement; node; node = node.parentElement) {
+    if (/auto|scroll/.test(getComputedStyle(node).overflowY)) return node;
+  }
+  return null;
 }
 
-function percent(progress: number): number {
-  const value = Number.isFinite(progress) ? progress : 0;
-  return Math.max(0, Math.min(100, Math.round(value <= 1 ? value * 100 : value)));
-}
-
-function errorDetail(error: unknown): string {
-  const raw = String((error as { message?: string })?.message ?? error ?? '');
-  return raw.replace(/^[A-Z_]+:\s*/, '').slice(0, 240);
-}
-
-/** Local wall-clock stamp used as the vault folder segment (`YYYY-MM-DD HH-mm-ss`). */
-export function localTimestamp(date: Date = new Date()): string {
-  const pad = (value: number) => String(value).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}-${pad(date.getMinutes())}-${pad(date.getSeconds())}`;
+function provisional(query: string, depth: ResearchDepth, includeWeb: boolean, useSources: boolean, collectionId: string | null): Session {
+  return normalizeSession({
+    sessionId: '', jobId: '', query, depth, includeWeb, useSources, collectionId,
+    status: 'running', phase: '', progress: 0, candidates: [], addedKeys: [], error: null, created: Date.now(),
+  });
 }
 
 export function ResearchPanel({
@@ -75,41 +69,57 @@ export function ResearchPanel({
   onClose,
   onAdded,
   onVaultChanged,
+  onOpenSettings,
 }: ResearchPanelProps) {
+  const dialogs = useDialog();
   const [topic, setTopic] = useState(initialQuery);
+  const [followUp, setFollowUp] = useState('');
   const [includeWeb, setIncludeWeb] = useState(includeWebDefault);
   const [useSources, setUseSources] = useState(useSourcesDefault);
   const [depth, setDepth] = useState<ResearchDepth>(initialDepth);
-  const [running, setRunning] = useState(false);
-  const [phase, setPhase] = useState<{ phase: string; progress: number } | null>(null);
-  const [candidates, setCandidates] = useState<ResearchCandidate[]>([]);
+  const [session, setSession] = useState<Session | null>(null);
+  const [thread, setThread] = useState<Session[]>([]);
+  const [history, setHistory] = useState<ResearchSummary[]>([]);
+  const [detail, setDetail] = useState('');
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [destination, setDestination] = useState(collectionId ?? '');
   const [savingNotebook, setSavingNotebook] = useState(false);
   const [savingNotes, setSavingNotes] = useState(false);
   const [notebookSaved, setNotebookSaved] = useState<Record<string, Set<string>>>({});
   const [notesSaved, setNotesSaved] = useState<Set<string>>(() => new Set());
+  const [report, setReport] = useState<string | null>(null);
+  const [savingReport, setSavingReport] = useState(false);
+  const [listOpen, setListOpen] = useState(false);
+  const [focusSource, setFocusSource] = useState<{ key: string; at: number } | null>(null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [preview, setPreview] = useState<ResearchPreview | null>(null);
   const [approvals, setApprovals] = useState<CloudApproval[]>([]);
+  const [urlOpen, setUrlOpen] = useState(false);
   const [urlInput, setUrlInput] = useState('');
   const [addingUrl, setAddingUrl] = useState(false);
+  const panelRef = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const question = useRef<HTMLTextAreaElement>(null);
+  const urlField = useRef<HTMLInputElement>(null);
   const previewDialog = useRef<HTMLDialogElement>(null);
   const previewClose = useRef<HTMLSpanElement>(null);
   const stopRef = useRef<(() => void) | null>(null);
-  const jobIdRef = useRef<string | null>(null);
+  const follow = useRef(false);
   const runToken = useRef(0);
+  const stopped = useRef(new Set<number>());
   const alive = useRef(true);
   const started = useRef(false);
+  const focusNext = useRef<'heading' | 'question' | null>(null);
+
+  const running = !!session && isRunning(session.status);
+  const live = (token: number) => alive.current && token === runToken.current;
+
+  const unwatch = () => { stopRef.current?.(); stopRef.current = null; };
 
   useEffect(() => {
     alive.current = true;
-    return () => {
-      alive.current = false;
-      stopRef.current?.();
-      stopRef.current = null;
-    };
+    return () => { alive.current = false; unwatch(); };
   }, []);
 
   useEffect(() => {
@@ -137,34 +147,82 @@ export function ResearchPanel({
     });
   }, [onClose]);
 
-  const mergeCandidates = (rows: ResearchCandidate[]) => {
-    if (!rows?.length) return;
-    setCandidates((current) => {
-      const merged = new Map(current.map((candidate) => [candidate.key, candidate]));
-      rows.forEach((candidate) => merged.set(candidate.key, candidate));
-      return [...merged.values()];
-    });
-  };
-
-  async function start() {
-    const query = topic.trim();
-    if (!query || running) return;
-    if (!vaultPath) { setError('Open a vault before starting research.'); return; }
-    if (!includeWeb && !useSources) { setError('Enable web scanning or Use my sources to start research.'); return; }
-    const targetCollection = collectionId || destination || undefined;
-    if (useSources && !targetCollection) { setError('Choose a notebook to use your selected sources.'); return; }
-    stopRef.current?.();
-    stopRef.current = null;
-    const token = ++runToken.current;
-    setRunning(true);
-    setError('');
-    setNotice('');
-    setPhase(null);
-    setCandidates([]);
+  const resetResults = () => {
     setSelected(new Set());
     setNotebookSaved({});
     setNotesSaved(new Set());
+    setReport(null);
+    setListOpen(false);
+    setFocusSource(null);
+    setNotice('');
+    setError('');
     setPreview(null);
+    setDetail('');
+    setFollowUp('');
+    setApprovals([]);
+  };
+
+  const update = (change: (current: Session) => Session) => setSession((current) => current && change(current));
+
+  async function refresh(sessionId: string, token: number) {
+    try {
+      const snapshot = normalizeSession(await researchRuntime.get(sessionId));
+      if (live(token)) update((current) => mergeSnapshot(current, snapshot));
+    } catch { /* Events still drive the panel. */ }
+  }
+
+  function watch(jobId: string, sessionId: string, token: number) {
+    unwatch();
+    stopRef.current = researchRuntime.subscribe(jobId, {
+      onReady: () => void refresh(sessionId, token),
+      onPhase: (payload) => {
+        if (!live(token)) return;
+        const phase = String(payload.phase).toLowerCase();
+        const status = phase === 'done' || phase === 'failed' || phase === 'cancelled' ? phase : 'running';
+        setDetail(payload.detail ?? '');
+        update((current) => ({ ...current, phase, status, progress: payload.progress }));
+        // Events carry neither the error nor what is only known at the end.
+        if (status !== 'running') void refresh(sessionId, token);
+      },
+      onActivity: ({ queries, stats, notices }) => {
+        if (live(token)) update((current) => ({ ...current, queries, stats, notices }));
+      },
+      onCandidates: (payload) => {
+        if (live(token)) update((current) => ({ ...current, candidates: mergeCandidates(current.candidates, payload.candidates ?? []) }));
+      },
+      onAnswer: ({ text, done }) => {
+        if (!live(token)) return;
+        // Measured before the text grows: follow only a reader who is at the end.
+        const box = scroller(panelRef.current);
+        follow.current = !!box && box.scrollHeight - box.scrollTop - box.clientHeight < 48;
+        update((current) => ({ ...current, answer: text, answerState: done ? 'done' : 'writing' }));
+      },
+    });
+  }
+
+  useLayoutEffect(() => {
+    if (!follow.current) return;
+    follow.current = false;
+    const box = scroller(panelRef.current);
+    if (box) box.scrollTop = box.scrollHeight;
+  }, [session?.answer]);
+
+  async function start(text: string, followUpOf?: Session) {
+    const query = text.trim();
+    if (!query || running) return;
+    if (!vaultPath) { setError('Open a vault before starting research.'); return; }
+    if (!includeWeb && !useSources) { setError('Turn on Web or My notebook sources in the Sources menu.'); return; }
+    const targetCollection = collectionId || destination || undefined;
+    if (useSources && !targetCollection) { setError('Choose a notebook to use your selected sources.'); return; }
+    unwatch();
+    const token = ++runToken.current;
+    const previous = session;
+    const earlier = thread;
+    resetResults();
+    setTopic(query);
+    setThread(followUpOf ? [...thread, followUpOf] : []);
+    setSession(provisional(query, depth, includeWeb, useSources, targetCollection ?? null));
+    focusNext.current = 'heading';
     try {
       const result = await researchRuntime.start({
         vaultPath,
@@ -174,90 +232,163 @@ export function ResearchPanel({
         includeWeb,
         useSources,
         requestId: crypto.randomUUID(),
+        ...(followUpOf ? { followUpOf: followUpOf.sessionId } : {}),
       });
-      if (!alive.current || token !== runToken.current) return;
-      jobIdRef.current = result.jobId;
-      stopRef.current = researchRuntime.subscribe(result.jobId, {
-        onPhase: (payload) => {
-          if (!alive.current || token !== runToken.current) return;
-          jobIdRef.current = payload.jobId;
-          setPhase({ phase: payload.phase, progress: payload.progress });
-          const terminal = ['done', 'complete', 'completed', 'failed', 'cancelled'];
-          if (!terminal.includes(payload.phase)) return;
-          setRunning(false);
-          if (payload.phase === 'failed') {
-            // Phase events do not carry the error; the persisted session does.
-            void researchRuntime.get(payload.sessionId).then((session) => {
-              if (!alive.current || token !== runToken.current) return;
-              setError(errorDetail(session.error) || 'Research failed.');
-            }).catch(() => { if (alive.current && token === runToken.current) setError('Research failed.'); });
-          }
-        },
-        onCandidates: (payload) => {
-          if (!alive.current || token !== runToken.current) return;
-          jobIdRef.current = payload.jobId;
-          mergeCandidates(payload.candidates ?? []);
-        },
-      });
-      // Recover anything emitted between the start call and registration.
-      try {
-        const session = await researchRuntime.get(result.sessionId);
-        if (!alive.current || token !== runToken.current) return;
-        mergeCandidates(session.candidates ?? []);
-        if (session.phase) setPhase({ phase: session.phase, progress: session.progress });
-        if (session.status === 'done' || session.status === 'failed' || session.status === 'cancelled') {
-          setRunning(false);
-          if (session.status === 'failed' && session.error) setError(errorDetail(session.error) || 'Research failed.');
-        }
-      } catch { /* Live phase/candidate events still drive the panel. */ }
+      if (stopped.current.has(token)) { await researchRuntime.cancel(result.jobId); return; }
+      if (!live(token)) return;
+      update((current) => ({ ...current, ...result }));
+      watch(result.jobId, result.sessionId, token);
     } catch (e) {
-      if (!alive.current || token !== runToken.current) return;
-      setRunning(false);
-      const message = String((e as { message?: string })?.message ?? e ?? '');
-      const detail = errorDetail(e);
-      setError(detail ? `Research could not start. ${detail}` : 'Research could not start.');
-      void message;
+      if (!live(token)) return;
+      setSession(followUpOf ? previous : null);
+      setThread(earlier);
+      setError(`Research could not start. ${errorDetail(e)}`.trim());
     }
   }
 
   async function cancel() {
-    const jobId = jobIdRef.current;
-    runToken.current++;
-    stopRef.current?.();
-    stopRef.current = null;
-    jobIdRef.current = null;
-    setRunning(false);
-    setPhase(null);
-    setCandidates([]);
-    setSelected(new Set());
-    setNotebookSaved({});
-    setNotesSaved(new Set());
-    setError('');
-    setNotice('');
-    if (jobId) {
-      try { await researchRuntime.cancel(jobId); }
-      catch (e) { if (alive.current) setError(`Could not cancel research. ${errorDetail(e)}`.trim()); }
+    if (!session) return;
+    if (!session.jobId) {
+      stopped.current.add(runToken.current);
+      runToken.current++;
+      setSession(null);
+      focusNext.current = 'question';
+      return;
+    }
+    const { jobId, sessionId } = session;
+    unwatch();
+    const token = ++runToken.current;
+    setApprovals([]);
+    setDetail('');
+    update((current) => ({ ...current, status: 'cancelled', phase: 'cancelled' }));
+    focusNext.current = 'heading';
+    try {
+      await researchRuntime.cancel(jobId);
+      await refresh(sessionId, token);
+    } catch (e) {
+      if (!live(token)) return;
+      setError(`Could not stop research. ${errorDetail(e)}`.trim());
+      update((current) => ({ ...current, status: 'running', phase: '' }));
+      watch(jobId, sessionId, token);
     }
   }
 
-  function selectCandidate(key: string, checked: boolean) {
+  async function openSession(sessionId: string) {
+    unwatch();
+    const token = ++runToken.current;
+    try {
+      const next = normalizeSession(await researchRuntime.get(sessionId));
+      const earlier: Session[] = [];
+      for (let id = next.followUpOf; id && earlier.length < 5;) {
+        try {
+          const row = normalizeSession(await researchRuntime.get(id));
+          earlier.unshift(row);
+          id = row.followUpOf;
+        } catch { break; }
+      }
+      if (!live(token)) return;
+      resetResults();
+      setThread(earlier);
+      setSession(next);
+      setTopic(next.query);
+      setDepth(next.depth);
+      setIncludeWeb(next.includeWeb);
+      setUseSources(next.useSources);
+      if (next.collectionId) setNotebookSaved({ [next.collectionId]: new Set(next.addedKeys) });
+      setListOpen(!isRunning(next.status) && next.answerState !== 'done' && next.candidates.length > 0);
+      focusNext.current = 'heading';
+      if (isRunning(next.status)) watch(next.jobId, sessionId, token);
+    } catch (e) {
+      if (live(token)) setError(`Could not open this research. ${errorDetail(e)}`.trim());
+    }
+  }
+
+  function newResearch() {
+    unwatch();
+    runToken.current++;
+    resetResults();
+    setSession(null);
+    setThread([]);
+    setTopic('');
+    focusNext.current = 'question';
+  }
+
+  useEffect(() => {
+    if (!focusNext.current) return;
+    (focusNext.current === 'heading' ? heading.current : question.current)?.focus({ preventScroll: true });
+    focusNext.current = null;
+  });
+
+  // The list is read whenever the question field is on screen.
+  const asking = !session;
+  useEffect(() => {
+    if (!asking || !vaultPath) return;
+    let current = true;
+    void researchRuntime.list(vaultPath).then((rows) => { if (current && Array.isArray(rows)) setHistory(rows); }).catch(() => {});
+    return () => { current = false; };
+  }, [asking, vaultPath]);
+
+  useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    if (autoStart && initialQuery.trim()) { void start(initialQuery); return; }
+    // A run still going from before the panel was closed is picked up again.
+    const token = runToken.current;
+    if (vaultPath) {
+      void researchRuntime.list(vaultPath).then((rows) => {
+        const active = Array.isArray(rows) ? rows.find((row) => isRunning(row.status)) : undefined;
+        if (active && live(token)) void openSession(active.sessionId);
+      }).catch(() => {});
+    }
+    // The panel is mounted per run; only the first mount should dispatch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function remove(row: ResearchSummary) {
+    const ok = await dialogs.confirm(`Delete “${row.query}” from recent research? Saved notes and sources stay.`, { title: 'Delete research', confirmLabel: 'Delete research', danger: true });
+    if (!ok) return;
+    try {
+      await researchRuntime.remove(vaultPath, row.sessionId);
+      if (!alive.current) return;
+      setHistory((current) => current.filter((item) => item.sessionId !== row.sessionId));
+      question.current?.focus();
+    } catch (e) {
+      if (alive.current) setError(`Could not delete. ${errorDetail(e)}`.trim());
+    }
+  }
+
+  const selectCandidate = useCallback((key: string, checked: boolean) => {
     setSelected((current) => {
       const next = new Set(current);
       if (checked) next.add(key); else next.delete(key);
       return next;
     });
-  }
+  }, []);
 
-  function selectableKeys(): string[] {
-    return [...selected].filter((key) => {
-      const candidate = candidates.find((row) => row.key === key);
-      return candidate && !candidate.duplicateOf;
-    });
-  }
+  const openPreview = useCallback(async (key: string) => {
+    setError('');
+    try {
+      const result = await researchRuntime.preview(key);
+      if (alive.current) setPreview(result);
+    } catch (e) {
+      if (alive.current) setError(`Preview is unavailable. ${errorDetail(e)}`.trim());
+    }
+  }, []);
+  const previewRow = useCallback((key: string) => void openPreview(key), [openPreview]);
+
+  const showSource = useCallback((key: string) => {
+    setListOpen(true);
+    setFocusSource({ key, at: Date.now() });
+  }, []);
+
+  const candidates = session?.candidates ?? [];
+  const chosen = candidates.filter((row) => selected.has(row.key) && !row.duplicateOf).map((row) => row.key);
+  const notebookKeys = chosen.filter((key) => !notebookSaved[destination]?.has(key));
+  const noteKeys = chosen.filter((key) => !notesSaved.has(key));
 
   async function saveToNotebook() {
     const target = destination;
-    const keys = selectableKeys().filter((key) => !notebookSaved[target]?.has(key));
+    const keys = notebookKeys;
     if (!keys.length || !target) return;
     setSavingNotebook(true);
     setError('');
@@ -266,7 +397,7 @@ export function ResearchPanel({
       const collection = await researchRuntime.addSources(vaultPath, target, keys);
       if (!alive.current) return;
       setNotebookSaved((current) => ({ ...current, [target]: new Set([...(current[target] ?? []), ...keys]) }));
-      setNotice(`Added ${keys.length} source${keys.length === 1 ? '' : 's'} to “${collection.title}”.`);
+      setNotice(`Added ${plural(keys.length, 'source')} to “${collection.title}”.`);
       await onAdded?.(collection);
     } catch (e) {
       if (alive.current) setError(`Could not save sources. ${errorDetail(e)}`.trim());
@@ -276,7 +407,7 @@ export function ResearchPanel({
   }
 
   async function saveAsNotes() {
-    const keys = selectableKeys().filter((key) => !notesSaved.has(key));
+    const keys = noteKeys;
     if (!keys.length) return;
     setSavingNotes(true);
     setError('');
@@ -285,13 +416,36 @@ export function ResearchPanel({
       const result = await researchRuntime.createNotes(vaultPath, keys, localTimestamp());
       if (!alive.current) return;
       setNotesSaved((current) => new Set([...current, ...keys]));
-      const count = result.paths.length;
-      setNotice(`Saved ${count} note${count === 1 ? '' : 's'} to ${result.folder}.`);
+      setNotice(`Saved ${plural(result.paths.length, 'note')} to ${result.folder}.`);
       onVaultChanged?.();
     } catch (e) {
       if (alive.current) setError(`Could not save notes. ${errorDetail(e)}`.trim());
     } finally {
       if (alive.current) setSavingNotes(false);
+    }
+  }
+
+  async function copyAnswer() {
+    if (!session) return;
+    const ok = await copyText(answerWithSources(session));
+    if (ok) setNotice('Copied the answer with its sources.');
+    else setError('Could not copy. Select the text and copy it yourself.');
+  }
+
+  async function saveReport() {
+    if (!session) return;
+    setSavingReport(true);
+    setError('');
+    setNotice('');
+    try {
+      const result = await researchRuntime.saveReport(vaultPath, session.sessionId);
+      if (!alive.current) return;
+      setReport(result.path);
+      onVaultChanged?.();
+    } catch (e) {
+      if (alive.current) setError(`Could not save the note. ${errorDetail(e)}`.trim());
+    } finally {
+      if (alive.current) setSavingReport(false);
     }
   }
 
@@ -318,15 +472,7 @@ export function ResearchPanel({
     }
   }
 
-  async function openPreview(key: string) {
-    setError('');
-    try {
-      const result = await researchRuntime.preview(key);
-      if (alive.current) setPreview(result);
-    } catch (e) {
-      if (alive.current) setError(`Preview is unavailable. ${errorDetail(e)}`.trim());
-    }
-  }
+  useEffect(() => { if (urlOpen) urlField.current?.focus(); }, [urlOpen]);
 
   useEffect(() => {
     const dialog = previewDialog.current;
@@ -343,14 +489,6 @@ export function ResearchPanel({
       if (previous && previous !== document.body && previous.isConnected) previous.focus();
     };
   }, [preview]);
-
-  useEffect(() => {
-    if (!autoStart || started.current) return;
-    started.current = true;
-    if (topic.trim()) void start();
-    // The panel is mounted per run; only the first mount should dispatch.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   // External requests wait on privacy consent. Surfacing the pending approval
   // here keeps a run from looking stalled at its first phase.
@@ -378,123 +516,203 @@ export function ResearchPanel({
     }
   }
 
-  const progress = phase ? percent(phase.progress) : 0;
-  const selectable = selectableKeys();
-  const notebookKeys = selectable.filter((key) => !notebookSaved[destination]?.has(key));
-  const noteKeys = selectable.filter((key) => !notesSaved.has(key));
-  const canSaveToNotebook = notebookKeys.length > 0 && !!destination && !savingNotebook;
-  const canSaveAsNotes = noteKeys.length > 0 && !savingNotes;
-  const doneEmpty = !running && !error && phase?.phase === 'done' && candidates.length === 0;
-  const doneEmptyNow = doneEmpty;
-  return <section className="research-panel" aria-label="Research">
-    <header className="research-panel__head">
-      <h3>Research {depth === 'deep' ? '· Deep' : ''}</h3>
-      {onClose && <PrismButton type="button" className="research-panel__close" onClick={onClose} aria-label="Close research">Close</PrismButton>}
-    </header>
+  const enter = (run: () => void) => (event: KeyboardEvent) => {
+    if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    run();
+  };
 
-    <div className="research-panel__depth" role="radiogroup" aria-label="Research depth">
-      <button
-        type="button"
-        role="radio"
-        aria-checked={depth === 'discover'}
-        className={`research-depth-option${depth === 'discover' ? ' is-active' : ''}`}
-        disabled={running}
-        onClick={() => setDepth('discover')}
-      >Discover</button>
-      <button
-        type="button"
-        role="radio"
-        aria-checked={depth === 'deep'}
-        className={`research-depth-option${depth === 'deep' ? ' is-active' : ''}`}
-        disabled={running}
-        onClick={() => setDepth('deep')}
-      >Deep Research</button>
-    </div>
+  const depthKeys = (event: KeyboardEvent) => {
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+    event.preventDefault();
+    const next = depth === 'deep' ? 'discover' : 'deep';
+    setDepth(next);
+    (event.currentTarget as HTMLElement).querySelector<HTMLElement>(`[data-depth="${next}"]`)?.focus();
+  };
 
-    <label className="research-panel__field">Topic
-      <PrismInput
-        aria-label="Topic"
-        value={topic}
-        disabled={running}
-        onValueChange={setTopic}
-        placeholder="What should Prism look for?"
-      />
-    </label>
+  const depthChoice = <div className="research-depth" role="radiogroup" aria-label="Research depth" onKeyDown={depthKeys}>
+    {DEPTHS.map(([value, label]) => <button
+      key={value}
+      type="button"
+      role="radio"
+      data-depth={value}
+      aria-checked={depth === value}
+      tabIndex={depth === value ? 0 : -1}
+      title={value === 'deep' ? 'Looks for gaps and searches again. Takes longer.' : 'One round of searches.'}
+      onClick={() => setDepth(value)}
+    >{label}</button>)}
+  </div>;
 
-    <div className="research-panel__options">
-      <label><PrismSwitch aria-label="Include web" checked={includeWeb} disabled={running} onCheckedChange={setIncludeWeb} /> Include web</label>
-      <label><PrismSwitch aria-label="Use my sources" checked={useSources} disabled={running} onCheckedChange={setUseSources} /> Use my sources</label>
-    </div>
+  const sourcesMenu = <StudyMenu className="research-sources-menu" label="Sources" icon={<><span>Sources</span><ChevronDown size={14} aria-hidden="true" /></>}>
+    <ResearchMenuItems>
+      <PrismButton type="button" role="menuitemcheckbox" aria-checked={includeWeb} onClick={() => setIncludeWeb((value) => !value)}>Web<span className="study-menu-state">{includeWeb ? 'On' : 'Off'}</span></PrismButton>
+      <PrismButton type="button" role="menuitemcheckbox" aria-checked={useSources} onClick={() => setUseSources((value) => !value)}>My notebook sources<span className="study-menu-state">{useSources ? 'On' : 'Off'}</span></PrismButton>
+    </ResearchMenuItems>
+  </StudyMenu>;
 
-    <div className="research-panel__actions">
-      {running
-        ? <PrismButton type="button" onClick={() => void cancel()}>Cancel</PrismButton>
-        : <PrismButton type="button" onClick={() => void start()} disabled={!topic.trim() || !vaultPath}>Start research</PrismButton>}
-    </div>
+  const askAgain = (label: string) => <PrismButton type="button" onClick={() => void start(session!.query, thread[thread.length - 1])}>{label}</PrismButton>;
+  const settingsButton = onOpenSettings && <PrismButton type="button" onClick={onOpenSettings}>Open AI settings</PrismButton>;
+  const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  const offlineHint = offline ? 'You are offline. Connect to the internet and try again. ' : '';
 
-    <div className="research-panel__url">
-      <label className="research-panel__field">Add a source URL
-        <PrismInput
-          aria-label="Source URL"
-          value={urlInput}
-          disabled={addingUrl || running}
-          onValueChange={setUrlInput}
-          placeholder="https://example.com/article"
-        />
-      </label>
-      <PrismButton type="button" onClick={() => void addUrl()} disabled={addingUrl || !urlInput.trim() || !(collectionId || destination)}>
-        {addingUrl ? 'Adding URL…' : 'Add URL'}
-      </PrismButton>
-    </div>
-
-    {(phase || running) && <div className="research-progress" role="status">
-      <span>{phase ? phaseLabel(phase.phase) : 'Starting research…'}</span>
-      {phase && <PrismProgress value={progress} max={100} aria-label="Research progress" />}
-      {phase && <span>{progress}%</span>}
-    </div>}
-
-    {approvals.length > 0 && <div className="research-approval" role="status">
-      <PrismGlass className="research-approval__glass" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <p>Allow Prism to contact <strong>{approvals[0].destination}</strong>?</p>
-        <div className="research-approval__actions">
-          <PrismButton type="button" onClick={() => void resolveApproval(approvals[0].id, true)}>Approve</PrismButton>
-          <PrismButton type="button" onClick={() => void resolveApproval(approvals[0].id, false)}>Deny</PrismButton>
-        </div>
-      </PrismGlass>
-    </div>}
-    {doneEmptyNow && <p className="research-notice" role="status">No new sources found. Try a broader question.</p>}
-    {error && <p className="research-error" role="alert">{error}</p>}
-
-    {candidates.length > 0 && <ul className="research-candidates" aria-label="Research candidates">
-      {candidates.map((candidate) => <li key={candidate.key}>
-        <CandidateCard
-          candidate={candidate}
-          selected={selected.has(candidate.key)}
-          onSelect={selectCandidate}
-          onPreview={(key) => void openPreview(key)}
-        />
-      </li>)}
-    </ul>}
-
-    {(candidates.length > 0 || notice) && <footer className="research-footer">
-      {collections && collections.length > 0 && <label className="research-panel__field">Save to notebook
+  function runView(current: Session) {
+    const { found, sites } = counts(current);
+    const finished = !running;
+    const hasSources = current.candidates.length > 0;
+    const status = running ? statusLine(current)
+      : current.status === 'failed' ? 'Research failed' : current.status === 'cancelled' ? 'Stopped' : 'Done';
+    const summary = [
+      found ? `${plural(found, 'page')} found${sites ? ` from ${plural(sites, 'site')}` : ''}` : '',
+      finished && current.stats.read ? `${current.stats.read} read` : '',
+      finished && current.stats.seconds ? `${Math.round(current.stats.seconds)} s` : '',
+    ].filter(Boolean).join(' · ');
+    const actions = chosen.length > 0 && <div className="research-selection" role="group" aria-label="Selected sources">
+      <span>{chosen.length} selected</span>
+      {collections && collections.length > 0 && <label>Save to notebook
         <select value={destination} onChange={(event) => setDestination(event.target.value)} disabled={savingNotebook}>
           <option value="">Select notebook</option>
           {collections.map((collection) => <option key={collection.id} value={collection.id}>{collection.title}</option>)}
         </select>
       </label>}
-      <div className="research-footer__actions">
-        <PrismButton type="button" onClick={() => void saveToNotebook()} disabled={!canSaveToNotebook}>
-          Save to notebook
-        </PrismButton>
-        <PrismButton type="button" onClick={() => void saveAsNotes()} disabled={!canSaveAsNotes}>
-          Save as notes
-        </PrismButton>
+      <PrismButton type="button" onClick={() => void saveToNotebook()} disabled={!notebookKeys.length || !destination || savingNotebook}>Save to notebook</PrismButton>
+      <PrismButton type="button" onClick={() => void saveAsNotes()} disabled={!noteKeys.length || savingNotes}>Save as notes</PrismButton>
+      <PrismButton type="button" onClick={() => setSelected(new Set())}>Clear</PrismButton>
+      {collections && !collections.length && <small>Create a notebook to keep sources there, or save them as notes.</small>}
+    </div>;
+
+    return <>
+      {thread.map((turn) => <EarlierTurn key={turn.sessionId} turn={turn} />)}
+      <h2 ref={heading} className="research-question" tabIndex={-1}>{current.query}</h2>
+
+      <div className="research-status">
+        {running && <span className="research-status__mark" aria-hidden="true" />}
+        <span role="status" aria-live="polite">{status}{running && detail ? `. ${detail}` : ''}</span>
+        {summary && <span className="research-muted">{summary}</span>}
+        {running && <PrismButton type="button" onClick={() => void cancel()}>Stop</PrismButton>}
       </div>
-      <p className="research-panel__hint">Save sources to a notebook or as vault notes.</p>
-    </footer>}
-    {notice && <p className="research-success" role="status">{notice}</p>}
-    {collections && !collections.length && <p className="research-panel__hint">Create a notebook to keep sources, or save as vault notes.</p>}
+      {current.queries.length > 0 && <details className="research-queries">
+        <summary>{plural(current.queries.length, 'search', 'searches')} made</summary>
+        <ol>{current.queries.map((query, index) => <li key={index}>{query}</li>)}</ol>
+      </details>}
+      {current.notices.map((line) => <p key={line} className="research-muted">{line}</p>)}
+
+      {approvals.length > 0 && <div className="research-message" role="status">
+        <p>Allow Prism to contact <strong>{approvals[0].destination}</strong>?</p>
+        <div className="research-row">
+          <PrismButton type="button" onClick={() => void resolveApproval(approvals[0].id, true)}>Approve</PrismButton>
+          <PrismButton type="button" onClick={() => void resolveApproval(approvals[0].id, false)}>Deny</PrismButton>
+        </div>
+      </div>}
+
+      {current.status === 'failed' && <div className="research-message research-message--error" role="alert">
+        <p>{offlineHint}{errorDetail(current.error) || 'Research failed.'}</p>
+        <div className="research-row">{askAgain('Try again')}{NEEDS_SETTINGS.test(current.error ?? '') && settingsButton}</div>
+      </div>}
+      {current.status === 'cancelled' && <div className="research-message">
+        <p>{hasSources || current.answer ? 'Stopped. What was found so far is kept.' : 'Stopped before anything was found.'}</p>
+        <div className="research-row">{askAgain('Run again')}</div>
+      </div>}
+      {current.status === 'done' && !hasSources && !current.answer && <div className="research-message" role="status">
+        <p>{offlineHint}No sources found. Try a broader question, or turn on Web in the Sources menu.</p>
+        <div className="research-row">{askAgain('Try again')}{sourcesMenu}</div>
+      </div>}
+
+      <ResearchSources
+        key={current.sessionId}
+        candidates={current.candidates}
+        loading={running}
+        open={listOpen}
+        onOpenChange={setListOpen}
+        focus={focusSource}
+        selected={selected}
+        onSelect={selectCandidate}
+        onPreview={previewRow}
+        actions={actions}
+      />
+      {notice && <p className="research-message" role="status">{notice}</p>}
+
+      {current.answer && <ResearchAnswer
+        answer={current.answer}
+        candidates={current.candidates}
+        unchecked={current.unchecked}
+        writing={running}
+        onShowSource={showSource}
+      />}
+      {running && current.phase === 'writing' && !current.answer && <div className="research-skeleton-lines" aria-hidden="true">
+        <span className="research-skeleton" /><span className="research-skeleton" /><span className="research-skeleton" />
+      </div>}
+
+      {finished && current.answerState === 'failed' && current.status !== 'failed' && <div className="research-message research-message--error" role="alert">
+        <p>{offlineHint}The answer could not be written. {errorDetail(current.answerError)}{hasSources ? ' The sources above can still be read and saved.' : ''}</p>
+        <div className="research-row">{askAgain('Try again')}{NEEDS_SETTINGS.test(current.answerError ?? '') && settingsButton}</div>
+      </div>}
+      {finished && current.status === 'done' && current.answerState === 'none' && hasSources && <div className="research-message">
+        <p>This research was saved without an answer.</p>
+        <div className="research-row">{askAgain('Ask again')}</div>
+      </div>}
+
+      {finished && current.answer && <div className="research-row">
+        <PrismButton type="button" onClick={() => void copyAnswer()}>Copy</PrismButton>
+        <PrismButton type="button" onClick={() => void saveReport()} disabled={savingReport || !!report}>Save as note</PrismButton>
+      </div>}
+      {report && <p className="research-message" role="status">
+        Saved to {report}. <button type="button" className="research-link" onClick={() => window.dispatchEvent(new CustomEvent('prism-open-citation', { detail: { path: report } }))}>Open note</button>
+      </p>}
+
+      {finished && current.sessionId && <section className="research-follow" aria-label="Follow-up">
+        {current.followUps.length > 0 && <ul>
+          {current.followUps.map((text) => <li key={text}><button type="button" onClick={() => void start(text, current)}><span>{text}</span><Plus size={16} aria-hidden="true" /></button></li>)}
+        </ul>}
+        <div className="research-follow__field">
+          <textarea aria-label="Follow-up question" placeholder="Ask a follow-up" rows={2} value={followUp} onChange={(event) => setFollowUp(event.target.value)} onKeyDown={enter(() => void start(followUp, current))} />
+          <PrismButton type="button" onClick={() => void start(followUp, current)} disabled={!followUp.trim()}>Ask</PrismButton>
+        </div>
+      </section>}
+    </>;
+  }
+
+  return <section ref={panelRef} className="research-panel" aria-label="Research">
+    <header className="research-head">
+      <h3>Research</h3>
+      {session && <PrismButton type="button" onClick={newResearch} icon={<Plus size={15} aria-hidden="true" />}>New research</PrismButton>}
+      <StudyMenu label="More" icon={<MoreHorizontal size={18} aria-hidden="true" />}>
+        <ResearchMenuItems>
+          <PrismButton type="button" role="menuitem" onClick={() => setUrlOpen(true)}>Add a URL</PrismButton>
+          {onOpenSettings && <PrismButton type="button" role="menuitem" onClick={onOpenSettings}>Research settings</PrismButton>}
+        </ResearchMenuItems>
+      </StudyMenu>
+      {onClose && <PrismButton type="button" onClick={onClose} aria-label="Close research" title="Close research" icon={<X size={16} aria-hidden="true" />} />}
+    </header>
+
+    {urlOpen && <form className="research-url" onSubmit={(event) => { event.preventDefault(); void addUrl(); }} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setUrlOpen(false); } }}>
+      <input ref={urlField} aria-label="Source URL" placeholder="https://example.com/article" value={urlInput} disabled={addingUrl} onChange={(event) => setUrlInput(event.target.value)} />
+      <PrismButton type="button" onClick={() => void addUrl()} disabled={addingUrl || !urlInput.trim() || !(collectionId || destination)}>{addingUrl ? 'Adding URL…' : 'Add URL'}</PrismButton>
+      <PrismButton type="button" onClick={() => setUrlOpen(false)}>Done</PrismButton>
+      {!(collectionId || destination) && <small>Create a notebook to add pages to it.</small>}
+    </form>}
+
+    {error && <p className="research-message research-message--error" role="alert">{error}</p>}
+    {!session && notice && <p className="research-message" role="status">{notice}</p>}
+
+    {session ? runView(session) : <>
+      <div className="research-ask">
+        <textarea
+          ref={question}
+          aria-label="Question"
+          placeholder="What do you want to find out?"
+          rows={3}
+          value={topic}
+          onChange={(event) => setTopic(event.target.value)}
+          onKeyDown={enter(() => void start(topic))}
+        />
+        <div className="research-ask__controls">
+          {depthChoice}
+          {sourcesMenu}
+          <PrismButton type="button" className="research-ask__go" onClick={() => void start(topic)} disabled={!topic.trim() || !vaultPath}>Research</PrismButton>
+        </div>
+      </div>
+      <ResearchHistory rows={history} onOpen={(row) => void openSession(row.sessionId)} onDelete={(row) => void remove(row)} />
+    </>}
 
     <dialog
       ref={previewDialog}
@@ -511,4 +729,15 @@ export function ResearchPanel({
       </>}
     </dialog>
   </section>;
+}
+
+/** An earlier question of the thread, closed until asked for. */
+function EarlierTurn({ turn }: { turn: Session }) {
+  const [open, setOpen] = useState(false);
+  return <details className="research-earlier" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>{turn.query}</summary>
+    {open && (turn.answer
+      ? <ResearchAnswer answer={turn.answer} candidates={turn.candidates} unchecked={turn.unchecked} />
+      : <p className="research-muted">No answer was written for this question.</p>)}
+  </details>;
 }

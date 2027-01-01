@@ -1597,7 +1597,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 size="sm"
                 className="sidebar-toolbar-button flex-1 bg-[var(--nb-card)] hover:bg-[var(--nb-card)] text-[var(--nb-secondary)] hover:text-[var(--nb-focus)] border border-[var(--nb-border)] rounded p-1.5 flex items-center justify-center transition-colors"
                 style={{ flex: 1, width: '100%' }}
-                title="Research (Discover & Deep Research)"
+                title="Research (quick or deep)"
                 aria-label="Research"
                 aria-haspopup="menu"
                 aria-expanded={researchMenuOpen}
@@ -1621,7 +1621,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     style={{ width: '100%', justifyContent: 'flex-start' }}
                     icon={<Search className="w-3.5 h-3.5 text-[var(--nb-secondary)]" aria-hidden="true" />}
                   >
-                    Discover Sources
+                    Quick research
                   </PrismButton>
                   <PrismButton
                     role="menuitem"
@@ -1633,7 +1633,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     style={{ width: '100%', justifyContent: 'flex-start' }}
                     icon={<Telescope className="w-3.5 h-3.5 text-[var(--nb-secondary)]" aria-hidden="true" />}
                   >
-                    Deep Research
+                    Deep research
                   </PrismButton>
                 </div>,
                 document.body,

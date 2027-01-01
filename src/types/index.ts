@@ -1134,6 +1134,8 @@ export interface AppSettings {
     requestTimeoutSeconds?: number;
   };
   vaultPath: string;
+  /** Address of the user's own SearXNG server for Research; empty is off. */
+  researchSearxngUrl?: string;
   ingestionScript: string;
   ingestionEngine: 'python' | 'rust';
   omniRoute: OmniRouteConfig & {
@@ -1629,7 +1631,26 @@ export interface ResearchCandidate {
   relevance: ResearchRelevance;
   duplicateOf: string | null;
   why: string;
+  /** Stable citation number; never renumbered once set. */
+  n?: number | null;
+  /** YYYY-MM-DD */
+  publishedAt?: string | null;
+  /** Short exact quotes that matched. */
+  passages?: string[];
+  cited?: boolean;
+  /** False while only the search passages are stored. */
+  fullText?: boolean;
 }
+
+export interface ResearchStats {
+  found: number;
+  sites: number;
+  read: number;
+  cited: number;
+  seconds: number;
+}
+
+export type ResearchAnswerState = 'none' | 'writing' | 'done' | 'failed';
 
 export interface ResearchSession {
   sessionId: string;
@@ -1646,6 +1667,43 @@ export interface ResearchSession {
   addedKeys: string[];
   error: string | null;
   created: number;
+  /** Markdown with citations as [1] or [2][5]. Absent in old saved sessions. */
+  answer?: string;
+  answerState?: ResearchAnswerState;
+  answerError?: string | null;
+  queries?: string[];
+  stats?: ResearchStats;
+  followUps?: string[];
+  notices?: string[];
+  followUpOf?: string | null;
+  /** UTF-16 [start, end) ranges of `answer` whose numbers no cited source has. */
+  unchecked?: number[][];
+}
+
+export interface ResearchSummary {
+  sessionId: string;
+  query: string;
+  depth: ResearchDepth;
+  status: ResearchSession['status'];
+  created: number;
+  stats?: ResearchStats;
+  followUpOf?: string | null;
+}
+
+export interface ResearchActivityEvent {
+  jobId: string;
+  sessionId: string;
+  queries: string[];
+  stats: ResearchStats;
+  notices: string[];
+}
+
+export interface ResearchAnswerEvent {
+  jobId: string;
+  sessionId: string;
+  /** The whole answer so far. */
+  text: string;
+  done: boolean;
 }
 
 export interface ResearchStartArgs {
@@ -1656,6 +1714,7 @@ export interface ResearchStartArgs {
   includeWeb: boolean;
   useSources: boolean;
   requestId?: string;
+  followUpOf?: string;
 }
 
 export interface ResearchPhaseEvent {
@@ -1663,6 +1722,7 @@ export interface ResearchPhaseEvent {
   sessionId: string;
   phase: string;
   progress: number;
+  detail?: string;
 }
 
 /** Opens the notebook Research panel from the Vault Sidebar action. */
