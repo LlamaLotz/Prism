@@ -911,8 +911,8 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
    <div className="study-research-menu" ref={researchMenuRoot}>
     <span ref={researchTrigger}><PrismButton type="button" aria-haspopup="menu" aria-expanded={researchMenu} disabled={!active} onClick={()=>setResearchMenu(v=>!v)} icon={<Telescope size={15} aria-hidden="true"/>}>Research</PrismButton></span>
     {researchMenu&&createPortal(<div ref={researchMenuBody} className="study-research-menu-body" role="menu" aria-label="Research options" style={{position:'fixed',left:researchPos.left,top:researchPos.top,right:'auto',zIndex:400}}>
-     <PrismButton type="button" role="menuitem" onClick={()=>openResearchRun('discover')} icon={<Search size={15} aria-hidden="true"/>}>Discover Sources</PrismButton>
-     <PrismButton type="button" role="menuitem" onClick={()=>openResearchRun('deep')} icon={<Telescope size={15} aria-hidden="true"/>}>Deep Research</PrismButton>
+     <PrismButton type="button" role="menuitem" onClick={()=>openResearchRun('discover')} icon={<Search size={15} aria-hidden="true"/>}>Quick research</PrismButton>
+     <PrismButton type="button" role="menuitem" onClick={()=>openResearchRun('deep')} icon={<Telescope size={15} aria-hidden="true"/>}>Deep research</PrismButton>
     </div>,document.body)}
    </div>
    <PrismButton disabled={busy} onClick={()=>void create()} icon={<Plus size={15}/>}>New notebook</PrismButton><StudyMenu label="Notebook actions" icon={<MoreHorizontal size={18}/>}><PrismButton onClick={onImport}>Import content</PrismButton><PrismButton disabled={!active} onClick={()=>void run(async()=>{const title=await dialogs.prompt('Collection name',{initialValue:active?.title});if(title?.trim()&&active)await saveCollection(active.sourceIds,title.trim());})}>Rename collection</PrismButton></StudyMenu></div></header>
@@ -925,7 +925,7 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
   </div>
   {research&&<div className="study-research-sheet" data-research-sheet="" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)setResearch(null);}}>
    <div className="study-research-sheet__panel">
-    <ResearchPanel key={research.key} vaultPath={vaultPath} collectionId={selected||null} collections={collections} initialQuery={research.query} initialDepth={research.depth} includeWebDefault useSourcesDefault autoStart={research.autoStart === true} onClose={()=>setResearch(null)} onAdded={async collection=>{commitServerCollection(collection);announceCollectionsChanged();await refreshSelection();}} onVaultChanged={onVaultChanged}/>
+    <ResearchPanel key={research.key} vaultPath={vaultPath} collectionId={selected||null} collections={collections} initialQuery={research.query} initialDepth={research.depth} includeWebDefault useSourcesDefault autoStart={research.autoStart === true} onClose={()=>setResearch(null)} onAdded={async collection=>{commitServerCollection(collection);announceCollectionsChanged();await refreshSelection();}} onVaultChanged={onVaultChanged} onOpenSettings={onOpenSettings}/>
    </div>
   </div>}
   {sourcePreview&&<div className="study-source-preview-overlay" role="dialog" aria-modal="true" aria-label="Source preview" onMouseDown={e=>{if(e.target===e.currentTarget)setSourcePreview(null);}}>

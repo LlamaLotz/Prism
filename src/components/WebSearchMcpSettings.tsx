@@ -85,7 +85,7 @@ export function WebSearchMcpSettings() {
         <div>
           <h3 className="ui-heading text-sm font-semibold text-slate-100">Web Search Engine</h3>
           <p className="text-xs text-slate-500 mt-1">
-            <code className="font-mono">mrkrsl/web-search-mcp</code> powers live web search for the AI assistant and Deep Research.
+            <code className="font-mono">mrkrsl/web-search-mcp</code> is an optional engine for the AI assistant’s web search and page reading. Research does not use it.
           </p>
         </div>
         <button

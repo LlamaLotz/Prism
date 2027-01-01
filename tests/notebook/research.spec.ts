@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 
 const NOTEBOOK = '/tests/notebook/study-harness.html';
 
@@ -38,13 +38,13 @@ async function openNotebook(page: Page, suffix = '') {
 
 async function openDiscover(page: Page) {
   await page.getByRole('button', { name: 'Research', exact: true }).click();
-  await page.getByRole('menu', { name: 'Research options' }).getByRole('menuitem', { name: 'Discover' }).click();
+  await page.getByRole('menu', { name: 'Research options' }).getByRole('menuitem', { name: 'Quick research' }).click();
   return page.getByRole('region', { name: 'Research' });
 }
 
 async function openDeepResearch(page: Page) {
   await page.getByRole('button', { name: 'Research', exact: true }).click();
-  await page.getByRole('menu', { name: 'Research options' }).getByRole('menuitem', { name: 'Deep Research' }).click();
+  await page.getByRole('menu', { name: 'Research options' }).getByRole('menuitem', { name: 'Deep research' }).click();
   return page.getByRole('region', { name: 'Research' });
 }
 
@@ -64,27 +64,36 @@ async function emitCandidates(page: Page) {
   }, candidates);
 }
 
+// Opens the list of sources and returns the row of one of them.
+async function showSources(panel: Locator) {
+  await panel.getByRole('button', { name: /^Show all \d+ sources?$/ }).click();
+}
+
+const ask = (panel: Locator) => panel.getByRole('button', { name: 'Research', exact: true }).click();
+
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}$/;
 
-test('Notebook Discover renders candidates, disables duplicates, and files a web source', async ({ page }) => {
+test('Notebook quick research renders candidates, disables duplicates, and files a web source', async ({ page }) => {
   await openNotebook(page);
   const panel = await openDiscover(page);
 
-  await expect(panel.getByLabel('Topic')).toHaveValue('Learning across disciplines');
-  await panel.getByRole('button', { name: 'Start research' }).click();
+  await expect(panel.getByLabel('Question')).toHaveValue('Learning across disciplines');
+  await ask(panel);
   await waitForResearchListener(page);
 
   await emitPhase(page, 'reading', 0.4);
-  await expect(panel.getByText('Reading pages', { exact: false })).toBeVisible();
+  await expect(panel.getByRole('status')).toHaveText('Reading pages');
 
   await emitCandidates(page);
+  await showSources(panel);
   await expect(panel.getByRole('link', { name: 'Deep learning overview' })).toBeVisible();
-  await expect(panel.getByText('87% relevant', { exact: true })).toBeVisible();
-  await expect(panel.getByText('Duplicate', { exact: true })).toBeVisible();
+  await expect(panel.getByText(/relevant|Why:/)).toHaveCount(0);
+  await expect(panel.getByText('example.com · Duplicate', { exact: true })).toBeVisible();
   const duplicate = panel.getByRole('checkbox', { name: 'Select Duplicate overview' });
   await expect(duplicate).toBeDisabled();
   await expect(duplicate).not.toBeChecked();
 
+  await panel.getByRole('button', { name: 'Details for Deep learning overview' }).click();
   await panel.getByRole('button', { name: 'Preview Deep learning overview' }).click();
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByText('Extracted text for web:1.')).toBeVisible();
@@ -112,9 +121,10 @@ test('Save as notes writes a timestamped folder and both actions keep the select
   await openNotebook(page);
   const panel = await openDiscover(page);
 
-  await panel.getByRole('button', { name: 'Start research' }).click();
+  await ask(panel);
   await waitForResearchListener(page);
   await emitCandidates(page);
+  await showSources(panel);
 
   const checkbox = panel.getByRole('checkbox', { name: 'Select Deep learning overview' });
   await checkbox.check();
@@ -150,13 +160,15 @@ test('Save to notebook tracks completion per destination', async ({ page }) => {
   await page.getByRole('button', { name: 'Switch to assistant view' }).click();
   const options = page.getByRole('button', { name: 'Search options' });
   await options.click();
-  await page.getByRole('menu', { name: 'Search options' }).getByRole('menuitemcheckbox', { name: 'Discover sources' }).click();
+  await page.getByRole('menu', { name: 'Search options' }).getByRole('menuitemcheckbox', { name: 'Quick research' }).click();
   await page.getByLabel('Message', { exact: true }).fill('Research deep learning');
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await waitForResearchListener(page);
   await emitCandidates(page);
 
-  const panel = page.getByRole('region', { name: 'Research' });
+  const panel = page.getByRole('region', { name: 'Research', exact: true });
+  await showSources(panel);
+  await expect(panel.getByRole('button', { name: 'Save to notebook' })).toHaveCount(0);
   await panel.getByRole('checkbox', { name: 'Select Deep learning overview' }).check();
   const save = panel.getByRole('button', { name: 'Save to notebook' });
   const select = panel.getByLabel('Save to notebook');
@@ -183,64 +195,72 @@ test('Save to notebook tracks completion per destination', async ({ page }) => {
   ]);
 });
 
-test('Cancel stops the job and returns the panel to idle', async ({ page }) => {
+test('Stop cancels the job and keeps what was found', async ({ page }) => {
   await openNotebook(page);
   const panel = await openDiscover(page);
 
-  await panel.getByRole('button', { name: 'Start research' }).click();
+  await ask(panel);
   await waitForResearchListener(page);
   await emitPhase(page, 'searching', 0.2);
-  await expect(panel.getByRole('button', { name: 'Cancel' })).toBeVisible();
-  await expect(panel.getByText('Searching', { exact: false })).toBeVisible();
+  await emitCandidates(page);
+  await expect(panel.getByRole('status')).toHaveText('Searching');
 
-  await panel.getByRole('button', { name: 'Cancel' }).click();
-  await expect(panel.getByRole('button', { name: 'Start research' })).toBeVisible();
-  await expect(panel.getByRole('button', { name: 'Cancel' })).toHaveCount(0);
-  await expect(panel.getByRole('status')).toHaveCount(0);
+  await panel.getByRole('button', { name: 'Stop', exact: true }).click();
+  await expect(panel.getByRole('status')).toHaveText('Stopped');
+  await expect(panel.getByRole('button', { name: 'Stop', exact: true })).toHaveCount(0);
+  await expect(panel.getByText('Stopped. What was found so far is kept.')).toBeVisible();
+  await expect(panel.getByRole('button', { name: 'Show all 2 sources' })).toBeVisible();
 
   const calls = await page.evaluate(() => (window as any).fixtureCalls);
   expect(calls).toContainEqual({ command: 'research_cancel', args: { jobId: 'job1' } });
+  await panel.getByRole('button', { name: 'New research' }).click();
+  await expect(panel.getByLabel('Question')).toBeFocused();
 });
 
-test('Deep Research is enabled from the notebook and starts with the deep depth', async ({ page }) => {
+test('Deep research is enabled from the notebook and starts with the deep depth', async ({ page }) => {
   await openNotebook(page);
   const panel = await openDeepResearch(page);
 
-  await expect(panel.getByRole('heading', { name: /Research · Deep/ })).toBeVisible();
-  // The depth toggle works directly inside the panel.
-  await panel.getByRole('radio', { name: 'Discover', exact: true }).click();
-  await expect(panel.getByRole('radio', { name: 'Discover', exact: true })).toBeChecked();
-  await expect(panel.getByRole('heading', { name: /Research · Deep/ })).toHaveCount(0);
-  await panel.getByRole('radio', { name: 'Deep Research', exact: true }).click();
-  await expect(panel.getByRole('radio', { name: 'Deep Research', exact: true })).toBeChecked();
-  await expect(panel.getByRole('heading', { name: /Research · Deep/ })).toBeVisible();
+  const deep = panel.getByRole('radio', { name: 'Deep', exact: true });
+  const quick = panel.getByRole('radio', { name: 'Quick', exact: true });
+  await expect(deep).toBeChecked();
+  await deep.focus();
+  await page.keyboard.press('ArrowLeft');
+  await expect(quick).toBeChecked();
+  await expect(quick).toBeFocused();
+  await deep.click();
 
-  await expect(panel.getByText('Deep Research is coming in a later update', { exact: false })).toHaveCount(0);
-  await panel.getByRole('button', { name: 'Start research' }).click();
+  await panel.getByLabel('Question').press('Shift+Enter');
+  expect(await page.evaluate(() => (window as any).fixtureCalls.some((call: any) => call.command === 'research_start'))).toBe(false);
+  await panel.getByLabel('Question').press('Enter');
   await waitForResearchListener(page);
-  await expect(page.getByText('Deep Research is coming in a later update', { exact: false })).toHaveCount(0);
-  await expect(panel.getByRole('button', { name: 'Cancel' })).toBeVisible();
+  await expect(panel.getByRole('button', { name: 'Stop', exact: true })).toBeVisible();
 
   const calls = await page.evaluate(() => (window as any).fixtureCalls);
   expect(calls.find((call: any) => call.command === 'research_start').args.depth).toBe('deep');
   await emitPhase(page, 'done', 1);
-  await expect(panel.getByRole('button', { name: 'Start research' })).toBeEnabled();
+  await expect(panel.getByRole('status').first()).toHaveText('Done');
 });
 
 test('Use my sources works without Include web, and Add URL wires research_add_url', async ({ page }) => {
   await openNotebook(page);
   const panel = await openDiscover(page);
-  await panel.getByRole('switch', { name: 'Include web' }).click();
-  // Sources alone are enough to start research; Include web is not required.
-  await expect(panel.getByRole('switch', { name: 'Use my sources' })).toBeChecked();
-  await panel.getByRole('button', { name: 'Start research' }).click();
+  await panel.getByLabel('Sources', { exact: true }).click();
+  await page.getByRole('menuitemcheckbox', { name: /^Web/ }).click();
+  // Sources alone are enough to start research; the web is not required.
+  await panel.getByLabel('Sources', { exact: true }).click();
+  await expect(page.getByRole('menuitemcheckbox', { name: /^My notebook sources/ })).toHaveAttribute('aria-checked', 'true');
+  await page.keyboard.press('Escape');
+  await ask(panel);
   await waitForResearchListener(page);
   const calls = await page.evaluate(() => (window as any).fixtureCalls);
   const start = calls.find((call: any) => call.command === 'research_start');
   expect(start.args).toMatchObject({ includeWeb: false, useSources: true });
 
   await emitPhase(page, 'done', 1);
-  await expect(panel.getByRole('button', { name: 'Start research' })).toBeEnabled();
+  await expect(panel.getByRole('status').first()).toHaveText('Done');
+  await panel.getByLabel('More', { exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Add a URL' }).click();
   await panel.getByLabel('Source URL').fill('https://example.com/new-source');
   await panel.getByRole('button', { name: 'Add URL' }).click();
   await expect(panel.getByText(/Added https:\/\/example.com\/new-source/)).toBeVisible();
@@ -255,9 +275,10 @@ test('Deep Research candidates can be saved as notes', async ({ page }) => {
   await openNotebook(page, '?deepresearch');
   const panel = await openDeepResearch(page);
 
-  await panel.getByRole('button', { name: 'Start research' }).click();
+  await ask(panel);
   await waitForResearchListener(page);
   await emitCandidates(page);
+  await showSources(panel);
   await panel.getByRole('checkbox', { name: 'Select Deep learning overview' }).check();
   await panel.getByRole('button', { name: 'Save as notes' }).click();
 
@@ -299,9 +320,9 @@ test('AI sidebar Web menu turns on Discover and renders research candidates inli
 
   const menu = page.getByRole('menu', { name: 'Search options' });
   await expect(menu.getByRole('menuitemcheckbox', { name: 'Web search' })).toBeVisible();
-  await expect(menu.getByRole('menuitemcheckbox', { name: 'Deep Research' })).toBeEnabled();
+  await expect(menu.getByRole('menuitemcheckbox', { name: 'Deep research' })).toBeEnabled();
   await expect(menu.getByRole('menuitem', { name: 'Deep research (soon)' })).toHaveCount(0);
-  await menu.getByRole('menuitemcheckbox', { name: 'Discover sources' }).click();
+  await menu.getByRole('menuitemcheckbox', { name: 'Quick research' }).click();
   await expect(menu).toHaveCount(0);
   await expect(options).toBeFocused();
 
@@ -321,10 +342,12 @@ test('AI sidebar Web menu turns on Discover and renders research candidates inli
 
   await emitPhase(page, 'ranking', 0.8);
   await emitCandidates(page);
-  const panel = page.getByRole('region', { name: 'Research' });
+  const panel = page.getByRole('region', { name: 'Research', exact: true });
+  await expect(panel.getByRole('status')).toHaveText('Ranking the sources');
+  await showSources(panel);
   await expect(panel.getByRole('link', { name: 'Deep learning overview' })).toBeVisible();
-  await expect(panel.getByText('Ranking results', { exact: false })).toBeVisible();
-  await expect(page.getByLabel('Save to notebook')).toHaveValue('c1');
+  await panel.getByRole('checkbox', { name: 'Select Deep learning overview' }).check();
+  await expect(panel.getByLabel('Save to notebook')).toHaveValue('c1');
 });
 
 test('unconfigured SharedChat shows full onboarding instead of the disabled composer or duplicate alert', async ({ page }) => {
