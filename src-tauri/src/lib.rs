@@ -4060,9 +4060,6 @@ pub fn run() {
                 responder.respond(research::response(&app, request));
             });
         })
-        // Rust-backed fetch (reqwest) so the AI Co-Pilot's OpenAI SDK calls
-        // don't depend on the webview's network stack (see Cargo.toml note).
-        .plugin(tauri_plugin_http::init())
         .plugin(navigation_guard())
         .setup(|app| {
             #[cfg(desktop)]
