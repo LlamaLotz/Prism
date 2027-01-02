@@ -29,7 +29,6 @@ import {
 } from '../../services/neuralBinary';
 import { Home, Network, Orbit, X } from '../icons';
 import { GraphStatus } from './GraphStatus';
-import { GraphBackdrop3D } from './graphBackdrop3d';
 import {
   buildNeuralSpatialGrid,
   pickNeuralPoint,
@@ -58,7 +57,6 @@ import { NeuralTimelineDock, type TimelineSpeed } from './NeuralTimelineDock';
 import { useNeuralProjection } from './useNeuralProjection';
 import { registerAmbient, type AmbientHandle } from '../../lib/ambient';
 import { usePrefersReducedMotion } from '../../utils/usePrefersReducedMotion';
-import type { BackdropLook } from '../backdrop/scenes';
 
 export interface GraphNeural3DProps {
   activeNote: NoteFile | null;
@@ -85,8 +83,6 @@ export interface GraphNeural3DProps {
   onNeuralPaletteChange?: (value: NeuralPalette) => void;
   /** Switch back to the regular 3D link graph from the neural dock. */
   onSelectGraph3dStyle?: (style: 'regular' | 'neural') => void;
-  /** Scene behind the graph; null or absent draws nothing. */
-  backdrop?: BackdropLook | null;
   /** Focus chip rendered above the canvas by the container. */
   focusOverlay?: React.ReactNode;
   /** Vault path used to scope projection progress events. */
@@ -218,7 +214,6 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
   onNeuralGlowChange,
   onNeuralPaletteChange,
   onSelectGraph3dStyle,
-  backdrop = null,
   focusOverlay,
   vaultPath = '',
   buildEmptyContextMenu,
@@ -323,7 +318,6 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const contentGroupRef = useRef<THREE.Group | null>(null);
-  const backdropRef = useRef<GraphBackdrop3D | null>(null);
   const composerRef = useRef<EffectComposer | null>(null);
   const bloomPassRef = useRef<UnrealBloomPass | null>(null);
   const bloomFailedRef = useRef(false);
@@ -423,8 +417,6 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
   autoRotateSpeedRef.current = autoRotateSpeed;
   const bgHexRef = useRef(bgHex);
   bgHexRef.current = bgHex;
-  const backdropPropRef = useRef(backdrop);
-  backdropPropRef.current = backdrop;
 
   const getOrBuildLayout = useCallback(
     (source: ParsedNeuralBinary, mode: NeuralLayoutMode, groupBy: ClusterGroupBy): Float32Array => {
@@ -667,13 +659,7 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
       console.warn('[neural] HDR bloom unavailable; rendering directly.', err);
     }
 
-    const sky = new GraphBackdrop3D(invalidate, true);
-    backdropRef.current = sky;
-    scene.add(sky.group);
-    sky.setLook(backdropPropRef.current ?? null);
-
     const applySize = (width: number, height: number) => {
-      sky.setSize(width, height);
       const w = Math.max(1, Math.round(width));
       const h = Math.max(1, Math.round(height));
       renderer.setSize(w, h, false);
@@ -1044,7 +1030,6 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
       canvas.removeEventListener('pointerup', onPointerUp);
       canvas.removeEventListener('pointercancel', onPointerCancel);
       canvas.removeEventListener('contextmenu', onContextMenu);
-      sky.dispose();
       composerRef.current = null;
       bloomPassRef.current = null;
       controls.dispose();
@@ -1067,7 +1052,6 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
       cameraRef.current = null;
       controlsRef.current = null;
       contentGroupRef.current = null;
-      backdropRef.current = null;
     };
   }, [invalidate]);
 
@@ -1535,18 +1519,13 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
     invalidate();
   }, [activeNoteIndex, binary, includeBlocks, invalidate]);
 
-  // Clear color / backdrop changes.
+  // Clear color changes.
   useEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer) return;
     renderer.setClearColor(bgHex, 1);
     invalidate();
   }, [bgHex, webglFailed, invalidate]);
-
-  useEffect(() => {
-    backdropRef.current?.setLook(backdrop ?? null);
-    invalidate();
-  }, [backdrop, webglFailed, invalidate]);
 
   // Auto-rotate sync.
   useEffect(() => {
@@ -1780,7 +1759,6 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
         data-neural-notes={binary?.noteCount ?? 0}
         data-neural-blocks-count={renderedBlockCount}
         data-neural-computing={computing ? 'true' : 'false'}
-        data-graph-backdrop={backdrop?.scene ?? 'none'}
         className="graph-canvas neural-canvas flex-1 overflow-hidden relative"
         style={{ backgroundColor: bgHex }}
         title="Drag to rotate • Scroll to zoom • Right-drag to pan"

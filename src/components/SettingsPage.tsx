@@ -2399,26 +2399,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       />
                     </Field>
                   )}
-                  <Field label="App backdrop" hint="Shows around panels and on empty screens. Rests when you stop moving the mouse.">
-                    <Segmented
-                      themeStyle={draft.appearance.themeStyle}
-                      ariaLabel="App backdrop"
-                      options={[
-                        { value: 'none', label: 'None' },
-                        { value: 'prism', label: 'Prism light' },
-                        { value: 'solar-system', label: 'Solar' },
-                        { value: 'stars', label: 'Stars' },
-                        { value: 'clouds', label: 'Clouds' },
-                      ]}
-                      value={draft.appearance.backgroundEnvironment}
-                      onChange={(v) =>
-                        patchNested('appearance', {
-                          ...draft.appearance,
-                          backgroundEnvironment: v as AppSettings['appearance']['backgroundEnvironment'],
-                        })
-                      }
-                    />
-                  </Field>
                   <Field
                     label="App icon"
                     hint="Logo in the sidebar, title bar and splash."
@@ -2525,27 +2505,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         patchNested('appearance', {
                           ...draft.appearance,
                           defaultGraphMode: v as AppSettings['appearance']['defaultGraphMode'],
-                        })
-                      }
-                    />
-                  </Field>
-                  <Field label="Graph backdrop" hint="Behind the 2D and 3D graphs. Rests when you stop moving the mouse.">
-                    <Segmented
-                      themeStyle={draft.appearance.themeStyle}
-                      ariaLabel="Graph backdrop"
-                      options={[
-                        { value: 'none', label: 'None' },
-                        { value: 'match', label: 'Match app' },
-                        { value: 'prism', label: 'Prism light' },
-                        { value: 'solar-system', label: 'Solar' },
-                        { value: 'stars', label: 'Stars' },
-                        { value: 'clouds', label: 'Clouds' },
-                      ]}
-                      value={draft.appearance.graphBackdrop ?? 'prism'}
-                      onChange={(v) =>
-                        patchNested('appearance', {
-                          ...draft.appearance,
-                          graphBackdrop: v as AppSettings['appearance']['graphBackdrop'],
                         })
                       }
                     />

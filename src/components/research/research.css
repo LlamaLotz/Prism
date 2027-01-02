@@ -98,13 +98,17 @@ html .research-panel button.research-primary.research-primary[type]:disabled { c
 
 /* Popup */
 /* One surface: the panel inside draws no frame of its own. */
-html .research-dialog .dialog-panel.research-dialog__panel { width: min(920px, 94vw); height: clamp(min(320px, 86vh), var(--research-content-height, 0px), min(86vh, 900px)); max-height: min(86vh, 900px); overflow-y: auto; overscroll-behavior: contain; background: linear-gradient(var(--nb-panel), var(--nb-panel)), var(--nb-canvas); border: 1px solid var(--nb-border); border-radius: var(--nb-radius); box-shadow: var(--nb-shadow); }
+html .research-dialog .dialog-panel.research-dialog__panel { width: min(800px, 94vw); height: clamp(min(320px, 86vh), var(--research-content-height, 0px), min(86vh, 900px)); max-height: min(86vh, 900px); overflow-y: auto; overscroll-behavior: contain; background: linear-gradient(var(--nb-panel), var(--nb-panel)), var(--nb-canvas); border: 1px solid var(--nb-border); border-radius: var(--nb-radius); box-shadow: var(--nb-shadow); }
 /* Only after the first measurement, so opening the popup does not animate. */
 html .research-dialog .dialog-panel.research-dialog__panel--settled { transition: height 220ms cubic-bezier(0.2, 0.7, 0.2, 1); }
 @media (prefers-reduced-motion: reduce) {
   html .research-dialog .dialog-panel.research-dialog__panel--settled { transition: none; }
 }
-html .research-dialog .research-panel { min-height: 0; padding: 16px; background: transparent; border: 0; border-radius: 0; }
+html .research-dialog .research-panel { min-height: 0; padding: 16px 24px 20px; background: transparent; border: 0; border-radius: 0; }
+html .research-dialog .research-panel > :is(*, .research-question) {
+  max-width: none;
+  margin-inline: 0;
+}
 /* Close stays in reach while long results scroll. */
 html .research-dialog .research-panel > .research-head { position: sticky; top: 0; z-index: 3; margin-block: -16px -6px; padding-block: 12px 8px; background: linear-gradient(var(--nb-panel), var(--nb-panel)), var(--nb-canvas); }
 

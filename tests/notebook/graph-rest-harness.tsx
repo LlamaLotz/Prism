@@ -2,16 +2,15 @@
 //
 // ?view=brain|3d|2d   which graph (default brain)
 // ?nodes=N            ring of N notes (default 60)
-// ?scene= ?mode=light|black ?pattern=   backdrop, theme and pattern
+// ?mode=light|black ?pattern=   theme and pattern
 // ?rest=ms            shortens the wait before motion comes to rest
-import { useMemo, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { GraphBrain3D } from '../../src/components/graph/GraphBrain3D';
 import { GraphView3D } from '../../src/components/GraphView3D';
 import { GraphView } from '../../src/components/GraphView';
 import { RetrievalTraceOverlay } from '../../src/components/trace/RetrievalTraceOverlay';
 import { AMBIENT } from '../../src/lib/ambient';
-import type { BackdropScene } from '../../src/components/backdrop/scenes';
 import type { TraceGlow } from '../../src/services/traceGlow';
 import type { GraphLink, GraphNode } from '../../src/types';
 import '../../src/index.css';
@@ -45,7 +44,6 @@ interface Settings {
   trace: 'none' | 'running' | 'done';
   autoRotate: boolean;
   width: string;
-  scene: BackdropScene | 'none';
   pureBlack: boolean;
 }
 
@@ -58,7 +56,6 @@ function Fixture() {
     trace: 'none',
     autoRotate: false,
     width: '100%',
-    scene: (query.get('scene') ?? 'none') as Settings['scene'],
     pureBlack: query.get('mode') === 'black',
   });
   const [data, setData] = useState(() => ({ count: settings.count, graph: graph(settings.count) }));
@@ -70,14 +67,7 @@ function Fixture() {
   const [project] = useState(() => (id: string) => projector.current?.(id) ?? null);
   Object.assign(window, { graphSet: (next: Partial<Settings>) => setSettings((old) => ({ ...old, ...next })) });
 
-  const backdrop = useMemo(
-    () => settings.scene === 'none' ? null : {
-      scene: settings.scene, dark: settings.themeMode === 'dark', pureBlack: settings.pureBlack, accent: '#38BDF8',
-    },
-    [settings.scene, settings.themeMode, settings.pureBlack],
-  );
   const common = {
-    backdrop,
     darkVariant: settings.pureBlack ? 'pure-black' as const : 'default' as const,
     graphData: data.graph,
     activeNote: null,

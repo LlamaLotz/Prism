@@ -401,3 +401,28 @@ test('a narrow window with a long title has no sideways scroll and does not jump
   expect(after.x + after.width).toBeLessThanOrEqual(640);
   expect(await panel.locator('.research-dialog__panel').evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(0);
 });
+
+test('popup header and textarea use symmetric, compact left and right padding', async ({ page }) => {
+  await boot(page);
+  await press(page);
+  const dialog = popup(page);
+  await expect(dialog).toBeVisible();
+
+  const gaps = await dialog.evaluate((root) => {
+    const panel = root.querySelector('.research-dialog__panel')!.getBoundingClientRect();
+    const head = root.querySelector('.research-head')!.getBoundingClientRect();
+    const textarea = root.querySelector('.research-ask textarea')!.getBoundingClientRect();
+    return {
+      head: { leftGap: head.left - panel.left, rightGap: panel.right - head.right },
+      textarea: { leftGap: textarea.left - panel.left, rightGap: panel.right - textarea.right },
+    };
+  });
+
+  for (const part of [gaps.head, gaps.textarea]) {
+    expect(part.leftGap).toBeGreaterThanOrEqual(20);
+    expect(part.leftGap).toBeLessThanOrEqual(32);
+    expect(part.rightGap).toBeGreaterThanOrEqual(20);
+    expect(part.rightGap).toBeLessThanOrEqual(32);
+    expect(Math.abs(part.leftGap - part.rightGap)).toBeLessThanOrEqual(2);
+  }
+});

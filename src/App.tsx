@@ -10,7 +10,6 @@ import { activeSharedChat, sharedStudy, study, type Collection } from './service
 import { ModelServiceRecovery } from './components/ModelServiceRecovery';
 import { TraceProvider } from './components/trace/TraceProvider';
 import { traceRuntime } from './services/traceRuntime';
-import { resolveGraphBackdrop } from './components/backdrop/scenes';
 import { AgentHud } from './components/AgentHud';
 import { appController } from './services/appController';
 import {
@@ -19,7 +18,7 @@ import {
   MIN_LIQUID_GLASS_PANEL_OPACITY,
 } from './defaultSettings';
 import { migrateEditorMode, migrateGlossEffects, migrateLegacyGoogleModel, migrateSimilarityThreshold } from './services/settingsMigration';
-import React, { useState, useEffect, useMemo, useRef, useCallback, Suspense, lazy, type ReactNode } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   closeContextMenu,
   openContextMenu,
@@ -117,14 +116,9 @@ import { PanelLeftOpen } from './components/icons';
 import { ToastCenter } from './components/ui/ToastCenter';
 import { toast } from './services/toast';
 import { coverAmbient } from './lib/ambient';
-import type { BackdropLook } from './components/backdrop/scenes';
 import { restoreTrashItem, saveBeforeDelete, type TrashItem } from './services/trash';
 import { installExternalLinks, openExternal } from './services/externalLinks';
 import { relocationOutcome } from './services/relocationOutcome';
-
-// Decoration only: the app goes on without it when its code cannot be loaded.
-const AppBackdrop = lazy<(look: BackdropLook) => ReactNode>(() => import('./components/backdrop/AppBackdrop')
-  .catch(() => ({ default: () => null })));
 
 const LOCAL_STORAGE_KEY = 'prism_app_settings';
 
@@ -6618,16 +6612,6 @@ export default function App() {
     <ModelServiceRecovery key={settings.vaultPath} />
     <TraceProvider notes={notes} activeNote={activeNote} layout={layout} onAutoOpen={(target) => navigateWorkspace(target)}>
     <div className="liquid-gloss-app flex flex-col h-screen w-screen bg-base text-slate-100 font-sans overflow-hidden">
-      {settings.appearance.backgroundEnvironment !== 'none' && (
-        <Suspense fallback={null}>
-          <AppBackdrop
-            scene={settings.appearance.backgroundEnvironment}
-            dark={settings.appearance.themeMode !== 'light'}
-            pureBlack={settings.appearance.themeMode !== 'light' && settings.appearance.darkVariant === 'pure-black'}
-            accent={settings.appearance.accentColor}
-          />
-        </Suspense>
-      )}
       {/* The live app shell mounts behind the splash as soon as boot completes
           (or the reveal starts), while the splash stays overlaid on top.
           This lets the shell crossfade in from blur + scale instead of cutting
@@ -6875,7 +6859,6 @@ export default function App() {
               labelQuality={settings.appearance.labelQuality}
               nodeColor={settings.appearance.graphNodeColor}
               accentColor={settings.appearance.accentColor}
-              graphBackdrop={resolveGraphBackdrop(settings.appearance)}
               themeStyle={settings.appearance.themeStyle}
               themeMode={settings.appearance.themeMode}
               darkVariant={settings.appearance.darkVariant ?? 'default'}

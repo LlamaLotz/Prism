@@ -23,8 +23,6 @@ import {
   textureBytes,
 } from './graph/labelPool';
 import { registerAmbient, type AmbientHandle } from '../lib/ambient';
-import type { BackdropLook } from './backdrop/scenes';
-import { backdropLight, GraphBackdrop3D } from './graph/graphBackdrop3d';
 import { GraphBatch } from './graph/graphBatch';
 
 interface GraphView3DProps {
@@ -59,8 +57,6 @@ interface GraphView3DProps {
   traceGlow?: TraceGlow | null;
   /** An AI trace is still arriving: it keeps the picture moving until it ends. */
   traceRunning?: boolean;
-  /** Scene behind the graph; null or absent draws nothing. */
-  backdrop?: BackdropLook | null;
   buildNodeContextMenu?: (node: GraphNode | null) => ContextMenuEntry[];
   buildEmptyContextMenu?: (options: { onReset: () => void; autoRotate?: boolean; onToggleAutoRotate?: () => void }) => ContextMenuEntry[];
   /** High-scale banner action: switch to full-vault Brain 3D. */
@@ -176,7 +172,6 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   focusOverlay,
   traceGlow,
   traceRunning = false,
-  backdrop = null,
   buildNodeContextMenu,
   buildEmptyContextMenu,
   onSwitchToBrain3D,
@@ -218,8 +213,6 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     awakeUntilRef.current = Math.max(awakeUntilRef.current, performance.now() + ms);
     ambientRef.current?.invalidate();
   }, []);
-  const backdropRef = useRef<GraphBackdrop3D | null>(null);
-  const backdropTimeRef = useRef(0);
   const traceRunningRef = useRef(traceRunning);
   traceRunningRef.current = traceRunning;
   const graphVisible = useCallback(() => {
@@ -1452,7 +1445,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     controls.autoRotateSpeed = autoRotate ? autoRotateSpeed : 0;
   }, [autoRotate, autoRotateSpeed]);
 
-  // Rebuild backdrop + set up glass lighting + tone mapping when theme changes.
+  // Set up glass lighting + tone mapping when theme changes.
   useEffect(() => {
     const g = graphRef.current; if (!g) return;
     const scene = g.scene?.(); if (!scene) return;
@@ -1483,34 +1476,6 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       if (bgObjectRef.current) { scene.remove(bgObjectRef.current); disposeBackground(bgObjectRef.current); bgObjectRef.current = null; }
     };
   }, [backgroundPattern, configuredNodeColor, isGlassTheme, isDarkMode, darkVariant, canvasBackgroundColor, bioluminescenceActive, graphData.nodes.length]);
-
-  // The backdrop lives in the same scene; the key light takes its direction
-  // and a little of its tint. Declared after the theme effect, which rebuilds
-  // the lights.
-  useEffect(() => {
-    const scene: THREE.Scene | undefined = graphRef.current?.scene?.();
-    if (!scene) return;
-    if (backdrop && !backdropRef.current) {
-      backdropRef.current = new GraphBackdrop3D(() => wake());
-      scene.add(backdropRef.current.group);
-    }
-    backdropRef.current?.setSize(size.width, size.height);
-    backdropRef.current?.setLook(backdrop);
-    const source = backdrop ? backdropLight(backdrop.scene) : null;
-    for (const child of scene.children) {
-      const light = child as THREE.DirectionalLight;
-      // The rim light from behind keeps its place.
-      if (!light.isDirectionalLight || light.position.y <= 0) continue;
-      const original: { position: THREE.Vector3; colour: THREE.Color } =
-        (light.userData.original ??= { position: light.position.clone(), colour: light.color.clone() });
-      light.position.copy(original.position);
-      light.color.copy(original.colour);
-      if (!source) continue;
-      light.position.set(...source.position);
-      light.color.lerp(new THREE.Color(source.colour), 0.6);
-    }
-    wake();
-  }, [backdrop, size, backgroundPattern, configuredNodeColor, isGlassTheme, isDarkMode, canvasBackgroundColor, wake]);
 
   // Attach / detach ONLY the UnrealBloomPass on ForceGraph3D's
   // postProcessingComposer. The composer always starts with a RenderPass; a
@@ -1632,8 +1597,6 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       sphereGeoRef.current?.dispose();
       for (const m of matCacheRef.current.values()) m.dispose();
       labelPoolRef.current?.clear();
-      backdropRef.current?.dispose();
-      backdropRef.current = null;
       ringTextureRef.current?.dispose();
       glowTextureRef.current?.dispose();
       nodeMeshesRef.current.clear();
@@ -1741,7 +1704,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     let controls: any = null;
     const onCameraChange = () => wake(250, false);
     /** Draws one frame of the force graph; true while it is still moving. */
-    const drawFrame = (now: number, dt: number, energy: number) => {
+    const drawFrame = (now: number) => {
       const g = graphRef.current;
       if (!g) return false;
       const focused = document.hasFocus();
@@ -1753,11 +1716,6 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       // The first frame after a pause would turn by the whole pause at once.
       if (controls) controls.autoRotate = orbit && now - lastStep < 100;
       lastStep = now;
-      const sky = backdropRef.current;
-      if (sky?.active) {
-        if (!reduceMotionRef.current) backdropTimeRef.current += dt * energy;
-        sky.update(backdropTimeRef.current, g.camera());
-      }
       // Resuming runs one tick of the library at once; pausing drops the next.
       g.resumeAnimation?.();
       g.pauseAnimation?.();
@@ -1835,8 +1793,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       ambientRef.current = registerAmbient({
         frame: drawFrame,
         isVisible: graphVisible,
-        // Trace particles are the only thing that moves by itself; the backdrop
-        // drifts only in frames drawn for another reason.
+        // Trace particles are the only thing that moves by itself.
         drifts: () => !reduceMotionRef.current && !!traceGlowRef.current?.links.size,
       });
       wake(1000);
@@ -1922,7 +1879,6 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       <div
         ref={containerRef}
         data-bioluminescence={bioluminescence ? 'true' : 'false'}
-        data-graph-backdrop={backdrop?.scene ?? 'none'}
         className="graph-canvas flex-1 overflow-hidden relative bg-[var(--color-base)]"
         title="Drag to rotate • Scroll to zoom • Right-drag to pan"
         onPointerLeave={handlePointerLeave}
