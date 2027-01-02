@@ -68,7 +68,6 @@ pub struct CacheInspection {
     pub gemma_available: bool,
     pub desired_dim: u32,
     pub stale: bool,
-    pub state_fingerprint: String,
 }
 
 #[derive(Debug, Clone)]
@@ -79,7 +78,6 @@ pub struct VaultSnapshot {
     pub folders: Vec<NeuralFolderEntry>,
     /// Maps normalized absolute path and normalized vault-relative path to note index.
     pub note_path_to_idx: HashMap<String, u32>,
-    pub includes_blocks: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -89,8 +87,6 @@ pub struct JobStatus {
     pub proj_version: u64,
     pub layout_kind: String,
     pub matryoshka_dim: u32,
-    pub embedded_notes: u32,
-    pub total_vault_notes: u32,
     pub progress: f32,
     pub message: Option<String>,
 }
@@ -282,7 +278,6 @@ pub fn inspect_cache_state(
     } else {
         0
     };
-    let state_fingerprint = compute_state_fingerprint(sig, desired_dim, &embedded_notes);
 
     let stale = if !gemma_available {
         false
@@ -334,7 +329,6 @@ pub fn inspect_cache_state(
         gemma_available,
         desired_dim,
         stale,
-        state_fingerprint,
     })
 }
 
@@ -726,7 +720,6 @@ pub fn build_snapshot_and_payload(
             block_slots: Vec::new(),
             folders: Vec::new(),
             note_path_to_idx: HashMap::new(),
-            includes_blocks: include_blocks,
         };
         return Ok((snapshot, payload));
     };
@@ -760,7 +753,6 @@ pub fn build_snapshot_and_payload(
             block_slots: Vec::new(),
             folders: Vec::new(),
             note_path_to_idx: HashMap::new(),
-            includes_blocks: include_blocks,
         };
         return Ok((snapshot, payload));
     }
@@ -939,7 +931,6 @@ pub fn build_snapshot_and_payload(
         block_slots,
         folders,
         note_path_to_idx,
-        includes_blocks: include_blocks,
     };
 
     Ok((snapshot, payload))
