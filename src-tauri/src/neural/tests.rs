@@ -641,3 +641,180 @@ fn neural_cache_tables_have_no_foreign_keys() {
         assert_eq!(fk_count, 0, "{table} must have no foreign key constraints");
     }
 }
+
+#[test]
+fn cached_reopen_benchmark_2k_notes_8k_blocks() {
+    const NOTE_COUNT: usize = 2_000;
+    const BLOCKS_PER_NOTE: usize = 4;
+    const BLOCK_COUNT: usize = NOTE_COUNT * BLOCKS_PER_NOTE;
+    const FOLDER_COUNT: usize = 10;
+
+    let db_dir = tempfile::tempdir().unwrap();
+    let db_path = db_dir.path().join("prism_vault_bench.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT);
+         CREATE TABLE embeddings (note_id TEXT PRIMARY KEY, vector BLOB NOT NULL, updated_at INTEGER);
+         CREATE TABLE block_embeddings (note_id TEXT NOT NULL, block_id TEXT NOT NULL, text TEXT NOT NULL, vector BLOB NOT NULL, updated_at INTEGER, PRIMARY KEY (note_id, block_id));",
+    )
+    .unwrap();
+    crate::knowledge::schema::migrate(&conn).unwrap();
+    crate::engine::vectors::ensure_columns(&conn).unwrap();
+    conn.execute("INSERT INTO knowledge_vaults(id, root) VALUES ('v1', 'C:/Vault')", [])
+        .unwrap();
+
+    let note_vec_bytes = (gemma::DIMENSIONS * 4) as i64;
+    let block_vec_bytes = gemma::DIMENSIONS as i64;
+
+    {
+        let tx = conn.unchecked_transaction().unwrap();
+        let mut ins_note = tx
+            .prepare(
+                "INSERT INTO knowledge_notes(id, vault_id, path, title, hash, parent_rel, mtime_ns)
+                 VALUES (?1, 'v1', ?2, ?3, ?4, ?5, 1700000100000000000)",
+            )
+            .unwrap();
+        let mut ins_emb = tx
+            .prepare("INSERT INTO embeddings(note_id, vector) VALUES (?1, zeroblob(?2))")
+            .unwrap();
+        let mut ins_prov = tx
+            .prepare(
+                "INSERT INTO knowledge_embedding_provenance(path, kind, hash, model)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .unwrap();
+        let mut ins_note_coord = tx
+            .prepare(
+                "INSERT INTO neural_note_coords(vault_id, note_uid, x, y, z, source_hash)
+                 VALUES ('v1', ?1, ?2, ?3, ?4, ?5)",
+            )
+            .unwrap();
+        let mut ins_block = tx
+            .prepare(
+                "INSERT INTO knowledge_blocks(id, note_id, anchor, text, kind, heading_path, hash, ordinal, start_line, end_line)
+                 VALUES (?1, ?2, ?3, 'bench block text', 'paragraph', '[\"Section\"]', ?4, ?5, ?6, ?7)",
+            )
+            .unwrap();
+        let mut ins_chunk_map = tx
+            .prepare(
+                "INSERT INTO knowledge_chunk_blocks(note_id, chunk_id, block_id, input_hash, model)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .unwrap();
+        let mut ins_block_i8 = tx
+            .prepare(
+                "INSERT INTO block_vectors_i8(note_id, block_id, scale, vector, source_hash)
+                 VALUES (?1, ?2, 0.01, zeroblob(?3), ?4)",
+            )
+            .unwrap();
+        let mut ins_block_coord = tx
+            .prepare(
+                "INSERT INTO neural_block_coords(vault_id, block_uid, note_uid, dx, dy, dz)
+                 VALUES ('v1', ?1, ?2, ?3, ?4, ?5)",
+            )
+            .unwrap();
+
+        for i in 0..NOTE_COUNT {
+            let folder = format!("Folder{:02}", i % FOLDER_COUNT);
+            let uid = format!("note-{i:04}");
+            let path = format!("C:/Vault/{folder}/Note{i:04}.md");
+            let title = format!("Note {i:04}");
+            let hash = format!("nh-{i:04}");
+
+            ins_note
+                .execute(params![uid, path, title, hash, folder])
+                .unwrap();
+            ins_emb.execute(params![path, note_vec_bytes]).unwrap();
+            ins_prov
+                .execute(params![path, "note", hash, gemma::MODEL_SIGNATURE])
+                .unwrap();
+            ins_prov
+                .execute(params![path, "block_i8", hash, gemma::MODEL_SIGNATURE])
+                .unwrap();
+
+            let t = i as f64 / NOTE_COUNT as f64;
+            let x = (t * 2.0 - 1.0).clamp(-1.0, 1.0);
+            let y = ((i % 97) as f64 / 48.0 - 1.0).clamp(-1.0, 1.0);
+            let z = ((i % 53) as f64 / 26.0 - 1.0).clamp(-1.0, 1.0);
+            ins_note_coord.execute(params![uid, x, y, z, hash]).unwrap();
+
+            for b in 0..BLOCKS_PER_NOTE {
+                let buid = format!("blk-{i:04}-{b}");
+                let chunk_id = format!("chk-{i:04}-{b}");
+                let anchor = format!("sec-{b}");
+                let bhash = format!("bh-{i:04}-{b}");
+                let start_line = (b as i64) * 10 + 1;
+                let end_line = start_line + 8;
+
+                ins_block
+                    .execute(params![buid, uid, anchor, bhash, b as i64, start_line, end_line])
+                    .unwrap();
+                ins_chunk_map
+                    .execute(params![uid, chunk_id, buid, bhash, gemma::MODEL_SIGNATURE])
+                    .unwrap();
+                ins_block_i8
+                    .execute(params![path, chunk_id, block_vec_bytes, hash])
+                    .unwrap();
+
+                let off = 0.01 * (b as f64 + 1.0);
+                ins_block_coord
+                    .execute(params![buid, uid, off, -off * 0.5, off * 0.25])
+                    .unwrap();
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO neural_projection_meta(
+                vault_id, model_signature, proj_version, matryoshka_dim, layout_kind,
+                embedded_note_count, embedded_block_count, state_fingerprint, computed_at
+             ) VALUES ('v1', ?1, 1, 256, 'umap', ?2, ?3, 'bench-fp', 1700000200)",
+            params![gemma::MODEL_SIGNATURE, NOTE_COUNT as i64, BLOCK_COUNT as i64],
+        )
+        .unwrap();
+        drop(ins_note);
+        drop(ins_emb);
+        drop(ins_prov);
+        drop(ins_note_coord);
+        drop(ins_block);
+        drop(ins_chunk_map);
+        drop(ins_block_i8);
+        drop(ins_block_coord);
+        tx.commit().unwrap();
+    }
+    drop(conn);
+
+    // Fresh cached reopen with zero ONNX session.
+    let reopened = Connection::open(&db_path).unwrap();
+    let started = std::time::Instant::now();
+    let inspection = inspect_cache_state(&reopened, "v1", None).unwrap();
+    let (snapshot, payload) =
+        build_snapshot_and_payload(&reopened, "v1", "C:/Vault", &inspection, true, false).unwrap();
+    let bytes = encode_prn1(&payload).unwrap();
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "neural cached_reopen_benchmark_2k_notes_8k_blocks: {:.2} ms ({} bytes, {} notes, {} blocks, {} folders)",
+        elapsed_ms,
+        bytes.len(),
+        payload.header.note_count,
+        payload.header.block_count,
+        payload.header.folder_count
+    );
+
+    let expected_bytes =
+        PRN1_HEADER_BYTES + NOTE_COUNT * 24 + FOLDER_COUNT * 4 + BLOCK_COUNT * 16;
+    assert!(!inspection.stale, "cached projection should not be stale");
+    assert!(inspection.gemma_available, "gemma provenance should be detected");
+    assert_eq!(payload.header.note_count as usize, NOTE_COUNT);
+    assert_eq!(payload.header.block_count as usize, BLOCK_COUNT);
+    assert_eq!(payload.header.folder_count as usize, FOLDER_COUNT);
+    assert_eq!(snapshot.note_uids.len(), NOTE_COUNT);
+    assert_eq!(snapshot.block_slots.len(), BLOCK_COUNT);
+    assert_eq!(bytes.len(), expected_bytes);
+    assert_ne!(payload.header.flags & FLAG_CACHED_READY, 0);
+    assert_ne!(payload.header.flags & FLAG_GEMMA_AVAILABLE, 0);
+    assert!(
+        elapsed_ms < 500.0,
+        "cached reopen for 2k notes + 8k blocks exceeded 500 ms budget in debug build: {elapsed_ms:.2} ms"
+    );
+}
