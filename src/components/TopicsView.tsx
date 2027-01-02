@@ -776,7 +776,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
   return (
     <div
       data-region="topics"
-      className={`topics-view flex-1 h-full flex flex-col overflow-hidden${!loading && !counting && topics.length === 0 && !error ? ' backdrop-open' : ''}`}
+      className="topics-view flex-1 h-full flex flex-col overflow-hidden"
     >
       <div className="topics-header py-2.5 border-b border-[var(--color-border)] flex items-center justify-between shrink-0 gap-3 flex-wrap">
         <div className="flex items-center gap-3 min-w-0">
