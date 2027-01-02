@@ -391,6 +391,10 @@ html .sidebar-index-status {
   color: var(--nb-text);
 }
 .sidebar-index-status__error {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
