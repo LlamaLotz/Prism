@@ -22,6 +22,7 @@ mod db;
 mod engine;
 mod fonts;
 mod graph_api;
+mod neural;
 mod knowledge;
 mod local_llm;
 mod offload;
@@ -4195,6 +4196,11 @@ pub fn run() {
             graph_api::get_graph_binary,
             graph_api::get_graph_nodes,
             graph_api::find_graph_nodes,
+            neural::get_neural_projection_binary,
+            neural::get_neural_folders,
+            neural::get_neural_hover_meta,
+            neural::get_neural_projection_status,
+            neural::recompute_neural_projection,
             resolver::find_notes_by_title,
             engine::embeddings::get_embedding_progress,
             relocation::relocate_vault_entry,

@@ -793,6 +793,34 @@ CREATE TABLE IF NOT EXISTS maintenance_state (
 CREATE TABLE IF NOT EXISTS topic_rename_journal (
  id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, old_key TEXT NOT NULL, new_tag TEXT NOT NULL,
  cursor TEXT, state TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS neural_projection_meta (
+ vault_id TEXT PRIMARY KEY,
+ model_signature TEXT NOT NULL,
+ proj_version INTEGER NOT NULL,
+ matryoshka_dim INTEGER NOT NULL,
+ layout_kind TEXT NOT NULL,
+ embedded_note_count INTEGER NOT NULL,
+ embedded_block_count INTEGER NOT NULL,
+ state_fingerprint TEXT NOT NULL,
+ computed_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS neural_note_coords (
+ vault_id TEXT NOT NULL,
+ note_uid TEXT NOT NULL,
+ x REAL NOT NULL,
+ y REAL NOT NULL,
+ z REAL NOT NULL,
+ source_hash TEXT NOT NULL,
+ PRIMARY KEY (vault_id, note_uid));
+CREATE TABLE IF NOT EXISTS neural_block_coords (
+ vault_id TEXT NOT NULL,
+ block_uid TEXT NOT NULL,
+ note_uid TEXT NOT NULL,
+ dx REAL NOT NULL,
+ dy REAL NOT NULL,
+ dz REAL NOT NULL,
+ PRIMARY KEY (vault_id, block_uid));
+CREATE INDEX IF NOT EXISTS idx_neural_block_coords_note
+ ON neural_block_coords (vault_id, note_uid);
 "#;
 
 /// Tracks the synthetic `__meta__` FTS row per note so alias/tag/folder/anchor
