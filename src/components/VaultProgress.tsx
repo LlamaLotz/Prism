@@ -20,7 +20,12 @@ export function VaultProgress({ onRetry }: { onRetry?: () => void }) {
           <div className="sidebar-index-status__row">
             {indexing.error ? (
               <>
-                <span className="sidebar-index-status__error">Index failed: {indexing.error}</span>
+                <span
+                  className="sidebar-index-status__error"
+                  title={`Index failed: ${indexing.error}`}
+                >
+                  Index failed: {indexing.error}
+                </span>
                 <button type="button" className="sidebar-index-status__retry" onClick={onRetry}>Retry</button>
               </>
             ) : (
