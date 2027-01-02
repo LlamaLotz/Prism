@@ -16,6 +16,8 @@
 // ?neighborhood=N  up to N neighbourhood notes, each in a folder of its own
 // ?graph=N      the loaded graph of a small vault has N notes
 // ?view=3d      regular 3D graph
+// ?view=neural  Neural View (Galaxy point cloud); ?blocks starts with blocks on
+// ?fallback     Neural View binary reports geometric fallback layout
 // ?star=N       in the graph of ?graph, note 0 is linked to N notes, each later note to one of those
 // ?active=N     note N of the large neighbourhood is open
 // ?status       the background-jobs status panel is shown
@@ -37,10 +39,20 @@ const query = new URLSearchParams(location.search);
 const count = Number(query.get('nodes')) || 20_000;
 const calls: Array<{ command: string; args: any }> = [];
 const selected: string[] = [];
+const selectedDetail: Array<{ title: string; blockId?: string; line?: number }> = [];
 let version = 5;
 let binaryRequests = 0;
 let staleLeft = query.has('stale') ? 1 : 0;
-Object.assign(window, { fixtureCalls: calls, fixtureSelected: selected });
+let neuralVersion = 7;
+const neuralNoteCount = 12;
+const neuralBlockCount = 6;
+const neuralFolders = ['Projects', 'Research', 'Archive'];
+const neuralFolderMeta = [
+  { index: 0, path: 'Projects', name: 'Projects', count: 6 },
+  { index: 1, path: 'Research', name: 'Research', count: 4 },
+  { index: 2, path: 'Archive', name: 'Archive', count: 2 },
+];
+Object.assign(window, { fixtureCalls: calls, fixtureSelected: selected, fixtureSelectedDetail: selectedDetail });
 const folders = Array.from({ length: Number(query.get('folders')) || 0 }, (_, i) => `Folder ${String(i).padStart(5, '0')}`);
 // Below 10,000 notes the app hands the whole graph to the container.
 const smallGraph = count > 10_000 ? { nodes: [], links: [] } : {
@@ -122,6 +134,126 @@ function binaryGraph(): ArrayBuffer {
   return buffer;
 }
 
+// PRN1 binary (docs/IPC_CONTRACT.md Neural View): 48-byte LE header plus
+// noteXYZ, noteFolderIdx, noteFolderHash, noteTimestampSec, noteDegree,
+// optional blockParentIdx and blockDeltaXYZ. Note 0 sits at the origin so the
+// canvas center always hits it; block 0 floats above it at world y = 0.8.
+function neuralBinary(includeBlocks: boolean): ArrayBuffer {
+  const n = neuralNoteCount;
+  const f = neuralFolders.length;
+  const b = includeBlocks ? neuralBlockCount : 0;
+  const length = 48 + n * 24 + f * 4 + b * 16;
+  const buffer = new ArrayBuffer(length);
+  const view = new DataView(buffer);
+  [...'PRN1'].forEach((char, i) => view.setUint8(i, char.charCodeAt(0)));
+  view.setUint32(4, 1, true);
+  view.setBigUint64(8, BigInt(neuralVersion), true);
+  view.setUint32(16, n, true);
+  view.setUint32(20, b, true);
+  view.setUint32(24, f, true);
+  view.setUint32(28, count, true);
+  view.setUint32(32, n, true);
+  const flags = 1 | 16 | (query.has('fallback') ? 8 : 0);
+  view.setUint32(36, flags, true);
+  view.setUint32(40, 256, true);
+  view.setUint32(44, 1_700_000_000, true);
+
+  let offset = 48;
+  const noteXYZ = new Float32Array(buffer, offset, n * 3);
+  offset += n * 12;
+  const noteFolderIdx = new Uint32Array(buffer, offset, n);
+  offset += n * 4;
+  const noteFolderHash = new Uint32Array(buffer, offset, f);
+  offset += f * 4;
+  const noteTimestampSec = new Uint32Array(buffer, offset, n);
+  offset += n * 4;
+  const noteDegree = new Uint32Array(buffer, offset, n);
+  offset += n * 4;
+  const blockParentIdx = new Uint32Array(buffer, offset, b);
+  offset += b * 4;
+  const blockDeltaXYZ = new Float32Array(buffer, offset, b * 3);
+
+  for (let i = 0; i < n; i += 1) {
+    if (i === 0) {
+      noteXYZ[0] = 0;
+      noteXYZ[1] = 0;
+      noteXYZ[2] = 0;
+    } else {
+      const ring = i - 1;
+      const angle = ring * 2.399963229728653;
+      const radius = 0.42 + (ring % 3) * 0.12;
+      noteXYZ[i * 3] = Math.cos(angle) * radius;
+      noteXYZ[i * 3 + 1] = ((ring % 5) - 2) * 0.18;
+      noteXYZ[i * 3 + 2] = Math.sin(angle) * radius;
+    }
+    noteFolderIdx[i] = i % f;
+    noteTimestampSec[i] = 1_700_000_000 + i * 86_400;
+    noteDegree[i] = (i % 5) + 1;
+  }
+  for (let i = 0; i < f; i += 1) noteFolderHash[i] = 0x9e3779b9 * (i + 1);
+  for (let j = 0; j < b; j += 1) {
+    blockParentIdx[j] = j % n;
+    if (j === 0) {
+      blockDeltaXYZ[0] = 0;
+      blockDeltaXYZ[1] = 1.6; // world y = 0.8 with BLOCK_DELTA_SCALE = 0.5
+      blockDeltaXYZ[2] = 0;
+    } else {
+      blockDeltaXYZ[j * 3] = Math.cos(j * 1.9) * 0.35;
+      blockDeltaXYZ[j * 3 + 1] = Math.sin(j * 1.3) * 0.25;
+      blockDeltaXYZ[j * 3 + 2] = Math.sin(j * 1.9) * 0.35;
+    }
+  }
+  return buffer;
+}
+
+function neuralStatus() {
+  const fallback = query.has('fallback');
+  return {
+    state: fallback ? 'ready' : 'ready',
+    projectionVersion: neuralVersion,
+    layoutKind: fallback ? 'geometric_fallback' : 'umap',
+    matryoshkaDim: 256,
+    modelSignature: 'mock-embeddinggemma',
+    embeddedNotes: fallback ? 5 : neuralNoteCount,
+    embeddedBlocks: neuralBlockCount,
+    totalVaultNotes: count,
+    computedAtSec: 1_700_000_000,
+    stale: false,
+    progress: 1,
+    message: null,
+  };
+}
+
+function neuralHoverMeta(kind: 'note' | 'block', indices: number[]) {
+  if (kind === 'block') {
+    return indices.map((index) => {
+      const parent = index % neuralNoteCount;
+      return {
+        index,
+        kind: 'block',
+        notePath: `Note ${parent}.md`,
+        title: `Note ${parent}`,
+        folder: neuralFolders[parent % neuralFolders.length],
+        updatedAtSec: 1_700_000_000 + parent * 86_400,
+        blockHeading: `Block heading ${index}`,
+        blockAnchor: `^block-${index}`,
+        blockLine: 10 + index,
+      };
+    });
+  }
+  return indices.map((index) => ({
+    index,
+    kind: 'note',
+    notePath: `Note ${index}.md`,
+    title: `Note ${index}`,
+    folder: neuralFolders[index % neuralFolders.length],
+    updatedAtSec: 1_700_000_000 + index * 86_400,
+    blockHeading: null,
+    blockAnchor: null,
+    blockLine: null,
+  }));
+}
+
 async function invoke(command: string, args: any = {}) {
   calls.push({ command, args });
   switch (command) {
@@ -184,6 +316,31 @@ async function invoke(command: string, args: any = {}) {
           return hub ? [{ id, index: Number(hub[1]) }] : [];
         }),
       };
+    case 'get_neural_projection_binary':
+      return neuralBinary(!!args.includeBlocks);
+    case 'get_neural_folders': {
+      const activeIndex =
+        openNote !== null && openNote >= 0 && openNote < neuralNoteCount ? openNote : null;
+      return {
+        stale: args.projectionVersion !== neuralVersion,
+        projectionVersion: neuralVersion,
+        activeNoteIndex: activeIndex,
+        folders: neuralFolderMeta,
+      };
+    }
+    case 'get_neural_hover_meta': {
+      if (args.projectionVersion !== neuralVersion) return { stale: true, items: [] };
+      const indices = Array.isArray(args.indices) ? args.indices.slice(0, 64) : [];
+      return {
+        stale: false,
+        items: neuralHoverMeta(args.kind === 'block' ? 'block' : 'note', indices),
+      };
+    }
+    case 'get_neural_projection_status':
+      return neuralStatus();
+    case 'recompute_neural_projection':
+      neuralVersion += 1;
+      return { ...neuralStatus(), projectionVersion: neuralVersion };
     default:
       return 0;
   }
@@ -234,6 +391,11 @@ function Menu() {
 function Fixture() {
   const [graphVersion, setGraphVersion] = useState(version);
   showVersion = setGraphVersion;
+  const initialView = query.get('view');
+  const [graph3dStyle, setGraph3dStyle] = useState<'regular' | 'brain' | 'neural'>(
+    initialView === '3d' ? 'regular' : initialView === 'neural' ? 'neural' : 'brain',
+  );
+  const [neuralShowBlocks, setNeuralShowBlocks] = useState(query.has('blocks'));
   return (
     <div style={{ height: '100%', display: 'flex' }}>
       <Menu />
@@ -244,11 +406,17 @@ function Fixture() {
         vaultNoteCount={count}
         graphVersion={graphVersion}
         activeNote={activeNote}
-        onSelectNoteByTitle={(id) => selected.push(id)}
+        onSelectNoteByTitle={(id, blockId, line) => {
+          selected.push(id);
+          selectedDetail.push({ title: id, blockId, line });
+        }}
         backgroundPattern="solid"
         themeMode={query.get('mode') === 'light' ? 'light' : 'dark'}
         defaultGraphMode={query.get('view') ? '3d' : '2d'}
-        graph3dStyle={query.get('view') === '3d' ? 'regular' : 'brain'}
+        graph3dStyle={graph3dStyle}
+        onSelectGraph3dStyle={setGraph3dStyle}
+        neuralShowBlocks={neuralShowBlocks}
+        onNeuralShowBlocksChange={setNeuralShowBlocks}
         persistNodePositions={query.has('old-layout')}
         autoRotateOnLoad={false}
         autoRotateSpeed={0.67}

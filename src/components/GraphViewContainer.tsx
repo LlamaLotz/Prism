@@ -8,7 +8,8 @@ import { Box, ChevronDown, Layers, Square, X, FileText, Columns2, Sparkles, Book
 import type { ContextMenuEntry } from '../services/contextMenuBus';
 import type { Collection } from '../services/study';
 import { GraphView, setGraphPalette as setPalette2D } from './GraphView';
-import { GraphView3D, GraphBrain3D, setGraphPalette3D as setPalette3D } from './graph/lazy3D';
+import { GraphView3D, GraphBrain3D, GraphNeural3D, setGraphPalette3D as setPalette3D } from './graph/lazy3D';
+import type { NeuralPalette } from '../services/neuralBinary';
 import type { BrainDisplay } from './graph/GraphBrain3D';
 import { GraphStatus } from './graph/GraphStatus';
 import { RetrievalTraceOverlay } from './trace/RetrievalTraceOverlay';
@@ -65,7 +66,7 @@ interface GraphViewContainerProps {
   /** External request to switch 2D/3D mode. */
   modeRequest?:{mode:'2d'|'3d';ts:number}|null;
   activeNote: NoteFile | null;
-  onSelectNoteByTitle: (title: string) => void;
+  onSelectNoteByTitle: (title: string, blockId?: string, line?: number) => void;
   /** Close the graph pane when the workspace is split. */
   onClose?: () => void;
   backgroundPattern: 'grid' | 'mesh' | 'solid';
@@ -84,11 +85,21 @@ interface GraphViewContainerProps {
   /** Dark-only palette variant (Default Dark / Pure Black) for the 3D brain. */
   darkVariant?: 'default' | 'pure-black';
   /** 3D graph style configured in Settings -> Graph. */
-  graph3dStyle?: 'regular' | 'brain';
+  graph3dStyle?: 'regular' | 'brain' | 'neural';
   /** Brain display mode configured in Settings -> Graph (only used when graph3dStyle === 'brain'). */
   brainDisplay?: BrainDisplay;
   /** Brain note/link size multiplier (0.35..2.5, default 1). */
   brainNodeSize?: number;
+  /** Persist the 3D style changed from the Neural View dock / Show menu. */
+  onSelectGraph3dStyle?: (style: 'regular' | 'neural') => void;
+  /** Neural View: show block satellites (persisted to appearance.neuralShowBlocks). */
+  neuralShowBlocks?: boolean;
+  /** Neural View: enable glow rendering. */
+  neuralGlow?: boolean;
+  /** Neural View: folder color palette. */
+  neuralPalette?: NeuralPalette;
+  /** Persist the Neural View Blocks dock toggle. */
+  onNeuralShowBlocksChange?: (value: boolean) => void;
   /** Persist graph3dStyle='brain' when the high-scale banner switches styles. */
   onRequestBrain3D?: () => void;
   /** Subtle bloom and luminous glow toggle shared by Regular 3D and Brain. */
@@ -103,12 +114,14 @@ const GraphShowMenu: React.FC<{
   showTopics: boolean;
   onToggleFolders: (checked: boolean) => void;
   onToggleTopics: (checked: boolean) => void;
-}> = ({ showFolders, showTopics, onToggleFolders, onToggleTopics }) => {
+  neuralActive?: boolean;
+  onSelectGraph3dStyle?: (style: 'regular' | 'neural') => void;
+}> = ({ showFolders, showTopics, onToggleFolders, onToggleTopics, neuralActive = false, onSelectGraph3dStyle }) => {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuId = useId();
-  const nonDefault = showTopics || !showFolders;
+  const nonDefault = showTopics || !showFolders || neuralActive;
 
   useEffect(() => {
     if (!open) return;
@@ -165,6 +178,22 @@ const GraphShowMenu: React.FC<{
             />
             <span>Topics</span>
           </label>
+          {onSelectGraph3dStyle && (
+            <>
+              <div className="mx-2 my-1 h-px bg-slate-500/20" role="separator" />
+              <button
+                type="button"
+                className="graph-show-row graph-show-action w-full text-left"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  onSelectGraph3dStyle(neuralActive ? 'regular' : 'neural');
+                }}
+              >
+                <span>{neuralActive ? '3D Link Graph' : 'Neural View'}</span>
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>
@@ -201,6 +230,11 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   graph3dStyle = 'regular',
   brainDisplay = 'living',
   brainNodeSize = 1,
+  onSelectGraph3dStyle,
+  neuralShowBlocks = false,
+  neuralGlow = false,
+  neuralPalette = 'prism-cyan',
+  onNeuralShowBlocksChange,
   onRequestBrain3D,
   graphBioluminescence = true,
 }) => {
@@ -242,10 +276,12 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   const [hoverFocusId, setHoverFocusId] = useState<string | null>(null);
 
   // Above 10,000 notes the app no longer loads the whole graph: 2D and 3D draw
-  // the backend neighbourhood and the Brain draws the binary graph.
+  // the backend neighbourhood and the Brain draws the binary graph. The Neural
+  // View owns its own binary projection and never needs the neighbourhood.
   const highScale = useMemo(() => isTauriRuntime(), []) && vaultNoteCount > BRAIN_BINARY_NOTE_THRESHOLD;
+  const neuralActive = graphMode === '3d' && graph3dStyle === 'neural';
   const binaryBrainActive = highScale && graphMode === '3d' && graph3dStyle === 'brain';
-  const neighborhoodActive = highScale && !binaryBrainActive;
+  const neighborhoodActive = highScale && !binaryBrainActive && !neuralActive;
 
   const [neighborhood, setNeighborhood] = useState<{
     vaultPath: string;
@@ -399,20 +435,21 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   const data = useMemo(() => {
     if (highScale) return highScaleGraph?.graph ?? EMPTY_GRAPH_DATA;
     // Past what a force layout draws, empty folders would only crowd out notes
-    // (the Brain draws points and shows them all).
+    // (the Brain and Neural View draw points and show them all).
     const emptyFolders =
       (graphMode === '3d' && graph3dStyle === 'brain') ||
+      neuralActive ||
       graphData.nodes.length + folders.length <= MAX_INTERACTIVE_FORCE_NODES;
     const base = showFolders ? withFolders(graphData, emptyFolders ? folders : []) : graphData;
     return showTopics ? withTopics(base, topicGroups) : base;
-  }, [highScale, highScaleGraph, EMPTY_GRAPH_DATA, graphData, folders, showFolders, showTopics, topicGroups, graphMode, graph3dStyle]);
+  }, [highScale, highScaleGraph, EMPTY_GRAPH_DATA, graphData, folders, showFolders, showTopics, topicGroups, graphMode, graph3dStyle, neuralActive]);
 
   // Map trace paths onto the real graph titles so the nodes and links
   // themselves glow; the overlay is reserved for things the graph cannot own.
   // The binary brain resolves its own trace against node indices.
   const traceGlow = useMemo(
-    () => (trace.active && !binaryBrainActive ? buildTraceGlow(trace, data, notes) : null),
-    [trace.active, trace.nodes, trace.edges, trace.selected, trace.queryAnchor, data, notes, binaryBrainActive],
+    () => (trace.active && !binaryBrainActive && !neuralActive ? buildTraceGlow(trace, data, notes) : null),
+    [trace.active, trace.nodes, trace.edges, trace.selected, trace.queryAnchor, data, notes, binaryBrainActive, neuralActive],
   );
 
   const pinnedBase = useMemo(
@@ -659,6 +696,15 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
     if (graphMode === '3d' && options.onToggleAutoRotate) {
       items.push({ kind: 'item', id: 'toggle-auto-rotate', label: 'Toggle Auto-Rotate', icon: Orbit, checked: !!options.autoRotate, onSelect: options.onToggleAutoRotate });
     }
+    if (onSelectGraph3dStyle) {
+      items.push({
+        kind: 'item',
+        id: 'toggle-neural-view',
+        label: neuralActive ? '3D Link Graph' : 'Neural View',
+        icon: Network,
+        onSelect: neuralActive ? switchToRegular3D : switchToNeural3D,
+      });
+    }
     return items;
   };
 
@@ -701,6 +747,14 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
     onRequestBrain3D?.();
   };
 
+  const selectGraph3dStyle = (style: 'regular' | 'neural') => {
+    switchMode('3d');
+    onSelectGraph3dStyle?.(style);
+  };
+
+  const switchToNeural3D = () => selectGraph3dStyle('neural');
+  const switchToRegular3D = () => selectGraph3dStyle('regular');
+
   const toggle = (
     <div className="graph-switcher">
       <GraphShowMenu
@@ -708,6 +762,8 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
         showTopics={showTopics}
         onToggleFolders={toggleFolders}
         onToggleTopics={toggleTopics}
+        neuralActive={neuralActive}
+        onSelectGraph3dStyle={onSelectGraph3dStyle ? selectGraph3dStyle : undefined}
       />
       <div className="seg-control graph-mode-group" role="group" aria-label="Graph mode">
         <button
@@ -799,6 +855,27 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
             />
           ) : null}
           onSwitchToBrain3D={switchToBrain3D}
+        />
+      ) : graph3dStyle === 'neural' ? (
+        <GraphNeural3D
+          activeNote={activeNote}
+          onSelectNoteByTitle={onSelectNoteByTitle}
+          toolbarExtra={toggle}
+          onClose={onClose}
+          autoRotateOnLoad={autoRotateOnLoad}
+          autoRotateSpeed={autoRotateSpeed}
+          themeStyle={themeStyle}
+          themeMode={themeMode}
+          darkVariant={darkVariant}
+          neuralShowBlocks={neuralShowBlocks}
+          neuralGlow={neuralGlow}
+          neuralPalette={neuralPalette}
+          onNeuralShowBlocksChange={onNeuralShowBlocksChange}
+          onSelectGraph3dStyle={onSelectGraph3dStyle ? selectGraph3dStyle : undefined}
+          backdrop={backdrop}
+          focusOverlay={overlay}
+          vaultPath={vaultPath}
+          buildEmptyContextMenu={buildEmptyMenu}
         />
       ) : graph3dStyle === 'brain' ? (
         <GraphBrain3D
