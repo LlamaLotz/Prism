@@ -469,6 +469,39 @@ pub(crate) fn read_db(app_handle: &AppHandle) -> Result<pool::Pooled, String> {
     pool::shared().get(&db_path(app_handle)?)
 }
 
+/// Strips the trailing SQL batch text that `rusqlite::Connection::execute_batch`
+/// appends to DDL error messages (`"... in CREATE TABLE ..."`), leaving only
+/// the concise SQLite diagnostic for logs and UI banners.
+pub(crate) fn format_ddl_error(err: rusqlite::Error) -> String {
+    let msg = err.to_string();
+    for (idx, _) in msg.match_indices(" in ") {
+        let rest = msg[idx + 4..].trim_start();
+        let starts_with_sql = [
+            "CREATE", "ALTER", "DROP", "PRAGMA", "INSERT", "UPDATE", "DELETE", "SELECT", "--", "/*",
+        ]
+        .iter()
+        .any(|kw| {
+            let Some(prefix) = rest.get(..kw.len()) else {
+                return false;
+            };
+            if !prefix.eq_ignore_ascii_case(kw) {
+                return false;
+            }
+            if *kw == "--" || *kw == "/*" {
+                return true;
+            }
+            matches!(
+                rest.as_bytes().get(kw.len()),
+                Some(b' ' | b'\t' | b'\r' | b'\n' | b'(')
+            )
+        });
+        if starts_with_sql {
+            return msg[..idx].trim_end().to_string();
+        }
+    }
+    msg
+}
+
 /// Migrates `backlinks` to the current block-aware layout:
 ///  - The oldest layout (keyed by `source_id`) is dropped and recreated.
 ///  - Layouts keyed by `target_id` are renamed in place to `target_path` and
@@ -486,7 +519,7 @@ fn migrate_backlinks(conn: &Connection) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         if rows.filter_map(Result::ok).next().is_some() {
             conn.execute_batch("DROP TABLE IF EXISTS backlinks;")
-                .map_err(|e| e.to_string())?;
+                .map_err(format_ddl_error)?;
             return Ok(());
         }
     }
@@ -504,7 +537,7 @@ fn migrate_backlinks(conn: &Connection) -> Result<(), String> {
                 "ALTER TABLE backlinks RENAME COLUMN target_id TO target_path;
                  ALTER TABLE backlinks ADD COLUMN target_block_id TEXT;",
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(format_ddl_error)?;
         }
     }
 
@@ -540,7 +573,7 @@ fn migrate_backlinks(conn: &Connection) -> Result<(), String> {
                      CREATE INDEX IF NOT EXISTS idx_backlinks_target ON backlinks(target_path);
                      CREATE INDEX IF NOT EXISTS idx_backlinks_source ON backlinks(source_path);",
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(format_ddl_error)?;
             }
         }
     }
@@ -549,6 +582,15 @@ fn migrate_backlinks(conn: &Connection) -> Result<(), String> {
 }
 
 fn init_schema(conn: &Connection) -> Result<(), String> {
+    let notes_existed: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='notes')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let notes_had_parent_rel = notes_existed && column_shape(conn, "notes", "parent_rel")?.is_some();
+
     conn.execute_batch(
         r#"
         PRAGMA foreign_keys = ON;
@@ -577,10 +619,6 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         );
         CREATE INDEX IF NOT EXISTS idx_aliases_note ON aliases(note_id);
         CREATE INDEX IF NOT EXISTS idx_aliases_alias_nocase ON aliases(alias COLLATE NOCASE);
-        CREATE INDEX IF NOT EXISTS idx_notes_parent_rel
-            ON notes(parent_rel, title COLLATE NOCASE, id);
-        CREATE INDEX IF NOT EXISTS idx_notes_title_nocase ON notes(title COLLATE NOCASE);
-        CREATE INDEX IF NOT EXISTS idx_notes_id_nocase ON notes(id COLLATE NOCASE);
 
         CREATE TABLE IF NOT EXISTS vault_folders (
             vault_root TEXT NOT NULL,
@@ -743,15 +781,194 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, created_at ASC);
         "#,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(format_ddl_error)?;
     // Additive columns for databases created before scale upgrades.
     ensure_column(conn, "notes", "mtime_ns", "INTEGER")?;
     ensure_column(conn, "notes", "size_bytes", "INTEGER")?;
     ensure_column(conn, "notes", "parent_rel", "TEXT NOT NULL DEFAULT ''")?;
     ensure_notes_parent_rel_schema(conn)?;
+    if notes_existed && !notes_had_parent_rel {
+        backfill_upgraded_notes_parent_rel(conn)?;
+    }
     ensure_notes_indexes(conn)?;
     // links/tags are created above, so deferred indexes can run only after them.
     crate::knowledge::schema::create_deferred_indexes_if_small(conn)?;
+    Ok(())
+}
+
+/// Populates `notes.parent_rel`, `knowledge_notes.parent_rel`, and
+/// `vault_folders` counts when upgrading an existing database whose `notes`
+/// table predated the `parent_rel` column.
+fn backfill_upgraded_notes_parent_rel(conn: &Connection) -> Result<(), String> {
+    use crate::vault_tree::{
+        folder_name_of, note_parent_rel, parent_rel_of, prefix_upper_bound, vault_path_prefix,
+        vault_root_key,
+    };
+    const BATCH_SIZE: usize = 2_000;
+
+    let has_knowledge_vaults: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_vaults')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !has_knowledge_vaults {
+        return Ok(());
+    }
+
+    let has_knowledge_notes: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_notes')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?
+        && column_shape(conn, "knowledge_notes", "parent_rel")?.is_some();
+
+    let vaults: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, root FROM knowledge_vaults")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+
+    for (vault_id, root_str) in vaults {
+        let root_key = vault_root_key(Path::new(&root_str));
+        let prefix = vault_path_prefix(&root_key);
+        let upper = prefix_upper_bound(&prefix);
+
+        let mut folder_note_counts: HashMap<String, i64> = HashMap::new();
+        let mut all_folders: HashSet<String> = HashSet::new();
+        let mut after: Option<String> = None;
+
+        loop {
+            let ids: Vec<String> = match after.as_deref() {
+                None => {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT id FROM notes WHERE id >= ?1 AND id < ?2 ORDER BY id LIMIT ?3",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let rows = stmt
+                        .query_map(params![prefix, upper, BATCH_SIZE as i64], |r| r.get(0))
+                        .map_err(|e| e.to_string())?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?
+                }
+                Some(cursor) => {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT id FROM notes WHERE id > ?1 AND id < ?2 ORDER BY id LIMIT ?3",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let rows = stmt
+                        .query_map(params![cursor, upper, BATCH_SIZE as i64], |r| r.get(0))
+                        .map_err(|e| e.to_string())?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?
+                }
+            };
+            if ids.is_empty() {
+                break;
+            }
+            after = ids.last().cloned();
+
+            let updates: Vec<(String, String)> = ids
+                .into_iter()
+                .map(|id| {
+                    let parent_rel = note_parent_rel(Path::new(&root_key), &id);
+                    if !parent_rel.is_empty() {
+                        *folder_note_counts.entry(parent_rel.clone()).or_insert(0) += 1;
+                        let mut current = parent_rel.clone();
+                        while !current.is_empty() {
+                            if !all_folders.insert(current.clone()) {
+                                break;
+                            }
+                            current = parent_rel_of(&current);
+                        }
+                    }
+                    (id, parent_rel)
+                })
+                .collect();
+
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            {
+                let mut update_note = tx
+                    .prepare_cached("UPDATE notes SET parent_rel = ?1 WHERE id = ?2")
+                    .map_err(|e| e.to_string())?;
+                let mut update_knowledge = if has_knowledge_notes {
+                    Some(
+                        tx.prepare_cached(
+                            "UPDATE knowledge_notes SET parent_rel = ?1 WHERE vault_id = ?2 AND path = ?3",
+                        )
+                        .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
+                for (id, parent_rel) in &updates {
+                    update_note
+                        .execute(params![parent_rel, id])
+                        .map_err(|e| e.to_string())?;
+                    if let Some(stmt) = update_knowledge.as_mut() {
+                        stmt.execute(params![parent_rel, vault_id, id])
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+
+        let mut sorted_folders: Vec<String> = all_folders.into_iter().collect();
+        sorted_folders.sort();
+        let mut direct_folder_counts: HashMap<String, i64> = HashMap::new();
+        for rel in &sorted_folders {
+            let parent = parent_rel_of(rel);
+            if !parent.is_empty() {
+                *direct_folder_counts.entry(parent).or_insert(0) += 1;
+            }
+        }
+
+        for chunk in sorted_folders.chunks(BATCH_SIZE) {
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            {
+                let mut upsert = tx
+                    .prepare_cached(
+                        "INSERT INTO vault_folders(vault_root, rel_path, parent_rel, name, direct_folder_count, direct_note_count)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT(vault_root, rel_path) DO UPDATE SET
+                             parent_rel = excluded.parent_rel,
+                             name = excluded.name,
+                             direct_folder_count = excluded.direct_folder_count,
+                             direct_note_count = excluded.direct_note_count",
+                    )
+                    .map_err(|e| e.to_string())?;
+                for rel in chunk {
+                    let parent = parent_rel_of(rel);
+                    let name = folder_name_of(rel);
+                    let folder_count = direct_folder_counts.get(rel).copied().unwrap_or(0);
+                    let note_count = folder_note_counts.get(rel).copied().unwrap_or(0);
+                    upsert
+                        .execute(params![
+                            root_key,
+                            rel,
+                            parent,
+                            name,
+                            folder_count,
+                            note_count
+                        ])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+    }
+
     Ok(())
 }
 
@@ -829,7 +1046,7 @@ fn ensure_notes_parent_rel_schema(conn: &Connection) -> Result<(), String> {
                 CREATE INDEX IF NOT EXISTS idx_notes_id_nocase ON notes(id COLLATE NOCASE);
                 "#,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(format_ddl_error)?;
             tx.commit().map_err(|e| e.to_string())
         })();
         let _ = conn.execute_batch("PRAGMA foreign_keys=ON;");
@@ -4222,6 +4439,216 @@ pub(crate) fn prune_deleted_blocks_while(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_ddl_error_strips_batch_sql_tails_and_preserves_short_messages() {
+        let with_create = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(
+                "no such column: parent_rel in CREATE INDEX IF NOT EXISTS idx_notes_parent_rel ON notes(parent_rel)"
+                    .to_string(),
+            ),
+        );
+        assert_eq!(format_ddl_error(with_create), "no such column: parent_rel");
+
+        let with_comment = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some("syntax error in \n  -- leading comment\n  CREATE TABLE t(x)".to_string()),
+        );
+        assert_eq!(format_ddl_error(with_comment), "syntax error");
+
+        let with_alter = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some("duplicate column name: x in ALTER TABLE t ADD COLUMN x TEXT".to_string()),
+        );
+        assert_eq!(format_ddl_error(with_alter), "duplicate column name: x");
+
+        let with_pragma = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some("disk I/O error in PRAGMA user_version = 5".to_string()),
+        );
+        assert_eq!(format_ddl_error(with_pragma), "disk I/O error");
+
+        let plain = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("database is locked".to_string()),
+        );
+        assert_eq!(format_ddl_error(plain), "database is locked");
+
+        let non_sql_in = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some("missing value in user profile".to_string()),
+        );
+        assert_eq!(
+            format_ddl_error(non_sql_in),
+            "missing value in user profile"
+        );
+    }
+
+    #[test]
+    fn upgrades_main_v4_database_without_parent_rel_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_dir = dir.path().join("vault");
+        std::fs::create_dir_all(vault_dir.join("Area").join("Sub")).unwrap();
+        let root_key = crate::vault_tree::vault_root_key(&vault_dir);
+        let root_note = crate::path_util::path_id(&vault_dir.join("Root.md"));
+        let nested_note = crate::path_util::path_id(&vault_dir.join("Area").join("Sub").join("Note.md"));
+        let db_path = dir.path().join("prism_vault.db");
+        {
+            let c = Connection::open(&db_path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE notes (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    updated_at INTEGER
+                 );
+                 CREATE TABLE knowledge_vaults (
+                    id TEXT PRIMARY KEY,
+                    root TEXT NOT NULL UNIQUE,
+                    revision INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE knowledge_notes (
+                    id TEXT PRIMARY KEY,
+                    vault_id TEXT NOT NULL REFERENCES knowledge_vaults(id),
+                    path TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    hash TEXT NOT NULL,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    empty_fts_rowid INTEGER,
+                    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+                 );
+                 CREATE TABLE knowledge_blocks (
+                    id TEXT PRIMARY KEY,
+                    note_id TEXT NOT NULL REFERENCES knowledge_notes(id),
+                    anchor TEXT,
+                    text TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    heading_path TEXT NOT NULL,
+                    hash TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    start_line INTEGER NOT NULL,
+                    end_line INTEGER NOT NULL,
+                    source_id TEXT,
+                    source_page INTEGER,
+                    source_bbox TEXT,
+                    fts_rowid INTEGER,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+                 );
+                 CREATE VIRTUAL TABLE knowledge_fts USING fts5(block_id UNINDEXED, note_id UNINDEXED, title, text, tokenize='unicode61');
+                 CREATE TABLE knowledge_edges(source TEXT NOT NULL, source_block TEXT NOT NULL, target_ref TEXT NOT NULL, target_anchor TEXT, start_line INTEGER NOT NULL, PRIMARY KEY(source_block,target_ref,target_anchor));
+                 CREATE INDEX knowledge_edges_source ON knowledge_edges(source);
+                 CREATE TABLE knowledge_embedding_provenance(path TEXT NOT NULL, kind TEXT NOT NULL, hash TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(path,kind));
+                 CREATE TABLE knowledge_chunk_blocks(note_id TEXT NOT NULL, chunk_id TEXT NOT NULL, block_id TEXT NOT NULL REFERENCES knowledge_blocks(id), input_hash TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(note_id,chunk_id,block_id));
+                 CREATE TABLE knowledge_jobs(id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, kind TEXT NOT NULL, dedup TEXT NOT NULL, priority INTEGER NOT NULL, state TEXT NOT NULL, progress REAL NOT NULL DEFAULT 0, payload TEXT NOT NULL, dependencies TEXT NOT NULL DEFAULT '[]', cpu_budget INTEGER NOT NULL DEFAULT 1, gpu_budget INTEGER NOT NULL DEFAULT 0, memory_estimate INTEGER NOT NULL DEFAULT 0, error TEXT, created_at INTEGER NOT NULL DEFAULT (unixepoch()), updated_at INTEGER NOT NULL DEFAULT (unixepoch()));
+                 CREATE UNIQUE INDEX knowledge_jobs_active ON knowledge_jobs(vault_id,dedup) WHERE state IN ('queued','running','waiting_for_approval');
+                 CREATE TABLE knowledge_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, vault_id TEXT NOT NULL, kind TEXT NOT NULL, entity_id TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()));
+                 CREATE INDEX knowledge_events_vault ON knowledge_events(vault_id,sequence);
+                 CREATE TABLE knowledge_operations(id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, tool TEXT NOT NULL, state TEXT NOT NULL, payload TEXT NOT NULL, error TEXT, created_at INTEGER NOT NULL DEFAULT (unixepoch()));
+                 CREATE INDEX knowledge_operations_vault ON knowledge_operations(vault_id,created_at);
+                 CREATE TABLE knowledge_documents(id TEXT NOT NULL, vault_id TEXT NOT NULL, locator TEXT NOT NULL, PRIMARY KEY(vault_id,id));
+                 CREATE TABLE document_revisions(revision TEXT NOT NULL, vault_id TEXT NOT NULL, document_id TEXT NOT NULL, source_hash TEXT NOT NULL, settings TEXT NOT NULL, runtime TEXT NOT NULL, artifact TEXT NOT NULL, artifact_hash TEXT NOT NULL, bytes INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, last_used INTEGER NOT NULL DEFAULT(unixepoch()), PRIMARY KEY(vault_id,revision));
+                 CREATE TABLE document_imports(id TEXT PRIMARY KEY,vault_id TEXT NOT NULL,job_id TEXT,state TEXT NOT NULL,payload TEXT NOT NULL,created_at INTEGER NOT NULL DEFAULT(unixepoch()));
+                 CREATE INDEX document_imports_vault ON document_imports(vault_id,state);
+                 CREATE TABLE document_outputs(vault_id TEXT NOT NULL,document_id TEXT NOT NULL,output_key TEXT NOT NULL,note_id TEXT NOT NULL,path TEXT NOT NULL,revision TEXT NOT NULL,fingerprint TEXT NOT NULL,physical_id TEXT NOT NULL,PRIMARY KEY(vault_id,document_id,output_key));
+                 CREATE TABLE document_block_sources(block_id TEXT PRIMARY KEY,document_id TEXT NOT NULL,revision TEXT NOT NULL,document_block_id TEXT NOT NULL,content_hash TEXT NOT NULL,location TEXT);
+                 CREATE TABLE document_import_batches(id TEXT PRIMARY KEY,vault_id TEXT NOT NULL,state TEXT NOT NULL,payload TEXT NOT NULL,error TEXT,created_at INTEGER NOT NULL DEFAULT(unixepoch()));
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO knowledge_vaults(id, root, revision) VALUES ('v1', ?1, 1)",
+                params![root_key],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO notes(id, title, path, updated_at) VALUES (?1, 'Root', ?1, 100), (?2, 'Note', ?2, 101)",
+                params![root_note, nested_note],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO knowledge_notes(id, vault_id, path, title, hash) VALUES ('n1', 'v1', ?1, 'Root', 'h1'), ('n2', 'v1', ?2, 'Note', 'h2')",
+                params![root_note, nested_note],
+            )
+            .unwrap();
+        }
+
+        let assert_upgraded = |c: &Connection| {
+            let idx_sql: String = c
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_notes_parent_rel'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let compact = idx_sql
+                .to_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join("");
+            assert!(
+                compact.contains("parent_rel,titlecollatenocase,id"),
+                "{idx_sql}"
+            );
+
+            let note_parent = |id: &str| -> String {
+                c.query_row("SELECT parent_rel FROM notes WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+            };
+            assert_eq!(note_parent(&root_note), "");
+            assert_eq!(note_parent(&nested_note), "Area/Sub");
+
+            let knowledge_parent = |path: &str| -> String {
+                c.query_row(
+                    "SELECT parent_rel FROM knowledge_notes WHERE vault_id='v1' AND path = ?1",
+                    [path],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            assert_eq!(knowledge_parent(&root_note), "");
+            assert_eq!(knowledge_parent(&nested_note), "Area/Sub");
+
+            let mut stmt = c
+                .prepare(
+                    "SELECT rel_path, parent_rel, name, direct_folder_count, direct_note_count
+                     FROM vault_folders WHERE vault_root = ?1 ORDER BY rel_path",
+                )
+                .unwrap();
+            let folders: Vec<(String, String, String, i64, i64)> = stmt
+                .query_map([&root_key], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                folders,
+                vec![
+                    ("Area".to_string(), "".to_string(), "Area".to_string(), 1, 0),
+                    (
+                        "Area/Sub".to_string(),
+                        "Area".to_string(),
+                        "Sub".to_string(),
+                        0,
+                        1
+                    ),
+                ]
+            );
+        };
+
+        let db = Database::open(&db_path).expect("v4 upgrade must succeed");
+        assert_upgraded(&db.conn);
+        drop(db);
+
+        reset_db_init_cache_for_test();
+        let reopened = Database::open(&db_path).expect("reopen after v4 upgrade must succeed");
+        assert_upgraded(&reopened.conn);
+    }
 
     #[test]
     fn legacy_notes_parent_rel_is_normalized_and_indexes_are_scale_ready() {
