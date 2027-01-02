@@ -217,4 +217,118 @@ test.describe('Neural View (Galaxy GPU point cloud)', () => {
     await expect(page.locator(`${graph} .graph-header button`).filter({ hasText: /brain/i })).toHaveCount(0);
     expect(errors).toEqual([]);
   });
+
+  test('morphs cleanly across galaxy, brain, clusters, and lifelines layouts', async ({ page }) => {
+    const errors = await openNeural(page);
+    const root = page.locator(neural);
+
+    for (const [mode, label] of [
+      ['brain', 'Brain'],
+      ['clusters', 'Clusters'],
+      ['lifelines', 'Lifelines'],
+      ['galaxy', 'Galaxy'],
+    ] as const) {
+      await root.locator(`[data-neural-layout-btn="${mode}"]`).click();
+      await expect(root).toHaveAttribute('data-neural-layout', mode);
+      await expect(root.locator(`[data-neural-dock-active="${mode}"]`)).toHaveText(label);
+      // Wait for the 650ms GPU morph to commit and settle.
+      await expect(root).toHaveAttribute('data-neural-morphing', 'false', { timeout: 10000 });
+    }
+    expect(errors).toEqual([]);
+  });
+
+  test('toggles Neural Glow and switches all color palettes', async ({ page }) => {
+    const errors = await openNeural(page);
+    const root = page.locator(neural);
+    const glowBtn = root.locator('[data-neural-glow-toggle]');
+    const paletteSelect = root.locator('[data-neural-palette-select]');
+
+    await expect(root).toHaveAttribute('data-neural-glow', 'false');
+    await glowBtn.click();
+    await expect(root).toHaveAttribute('data-neural-glow', 'true');
+    await expect(glowBtn).toHaveAttribute('aria-pressed', 'true');
+
+    for (const palette of ['synapse-violet', 'emerald', 'solar-amber', 'monochrome', 'prism-cyan'] as const) {
+      await paletteSelect.selectOption(palette);
+      await expect(root).toHaveAttribute('data-neural-palette', palette);
+    }
+
+    await glowBtn.click();
+    await expect(root).toHaveAttribute('data-neural-glow', 'false');
+    expect(errors).toEqual([]);
+  });
+
+  test('timeline replay play/pause/scrub, monthly filter toggle, and folder trail toggle & clear', async ({ page }) => {
+    const errors = await openNeural(page);
+    const root = page.locator(neural);
+
+    // Timeline speed & play/pause/scrub.
+    const speedBtn = root.locator('[data-neural-timeline-speed]');
+    await expect(speedBtn).toHaveText('1x');
+    await speedBtn.click();
+    await expect(speedBtn).toHaveText('2x');
+    await speedBtn.click();
+    await expect(speedBtn).toHaveText('4x');
+
+    const playBtn = root.locator('[data-neural-timeline-play]');
+    await playBtn.click();
+    await expect(playBtn).toHaveAttribute('aria-pressed', 'true');
+    await playBtn.click();
+    await expect(playBtn).toHaveAttribute('aria-pressed', 'false');
+
+    const scrubber = root.locator('[data-neural-timeline-scrubber]');
+    await scrubber.fill('400');
+    await scrubber.dispatchEvent('input');
+    await expect(root.locator('[data-neural-timeline-date]')).not.toBeEmpty();
+
+    // Monthly activity bar chart toggle filter on/off.
+    const firstMonthBar = root.locator('[data-neural-month-bar]').first();
+    const monthKey = await firstMonthBar.getAttribute('data-neural-month-bar');
+    expect(monthKey).toBeTruthy();
+    await firstMonthBar.click();
+    await expect(root).toHaveAttribute('data-neural-month', monthKey!);
+    await expect(firstMonthBar).toHaveAttribute('aria-pressed', 'true');
+    await firstMonthBar.click();
+    await expect(root).toHaveAttribute('data-neural-month', '');
+
+    // Folder trail chip toggle & clear.
+    const folderChip = root.locator('[data-neural-folder-chip="0"]');
+    await expect(folderChip).toBeVisible();
+    await folderChip.click();
+    await expect(root).toHaveAttribute('data-neural-trail', '0');
+    await expect(folderChip).toHaveAttribute('aria-pressed', 'true');
+
+    // Trail remains active when morphing to Brain & Lifelines.
+    await root.locator('[data-neural-layout-btn="brain"]').click();
+    await expect(root).toHaveAttribute('data-neural-layout', 'brain');
+    await expect(root).toHaveAttribute('data-neural-trail', '0');
+
+    await root.locator('[data-neural-trail-clear]').click();
+    await expect(root).toHaveAttribute('data-neural-trail', '');
+    expect(errors).toEqual([]);
+  });
+
+  test('dock fits cleanly down to 240px pane width without header violations', async ({ page }) => {
+    const errors = await openNeural(page);
+    const root = page.locator(neural);
+    await page.setViewportSize({ width: 240, height: 700 });
+    await page.waitForTimeout(150);
+
+    const metrics = await root.evaluate((el) => {
+      const bounds = el.getBoundingClientRect();
+      const dock = el.querySelector('[data-neural-dock-shell]')?.getBoundingClientRect();
+      return {
+        canvasWidth: bounds.width,
+        dockLeft: dock?.left ?? 0,
+        dockRight: dock?.right ?? 0,
+        canvasLeft: bounds.left,
+        canvasRight: bounds.right,
+      };
+    });
+    expect(metrics.dockLeft).toBeGreaterThanOrEqual(metrics.canvasLeft - 1);
+    expect(metrics.dockRight).toBeLessThanOrEqual(metrics.canvasRight + 1);
+    await expect(page.locator(`${graph} .graph-mode-group button`)).toHaveCount(2);
+    await expect(page.locator(`${graph} .graph-header button`).filter({ hasText: /brain/i })).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
 });

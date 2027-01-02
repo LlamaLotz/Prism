@@ -1,17 +1,21 @@
 /**
- * GraphNeural3D — static Galaxy GPU point-cloud view of the vault's
- * EmbeddingGemma projection.
+ * GraphNeural3D — interactive GPU point-cloud view of the vault's
+ * EmbeddingGemma projection with vertex-shader layout morphing (Galaxy,
+ * Brain, Clusters, Lifelines), optional HDR Neural Glow bloom preset,
+ * chronological timeline replay, monthly activity filter, and clickable
+ * 3D folder trails.
  *
- * Notes are drawn as one THREE.Points cloud with a custom ShaderMaterial
- * (crisp AA discs: Industrial rings / Liquid Glass soft translucent), and
- * block satellites as an optional second Points cloud. Coordinates arrive
- * normalized to [-1, 1] from `get_neural_projection_binary`; labels are never
- * painted into canvases — hover metadata comes from `get_neural_hover_meta`
- * and only ever shows title, block heading/anchor, folder and date.
+ * Labels are never painted into canvases — hover metadata comes from
+ * `get_neural_hover_meta` and only ever shows title, block heading/anchor,
+ * folder and date.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import type { NoteFile } from '../../types';
 import {
   useContextMenu,
@@ -31,6 +35,26 @@ import {
   pickNeuralPoint,
   type NeuralSpatialGrid,
 } from './neuralSpatialIndex';
+import {
+  buildBlockWorldPositions,
+  buildFolderTrailIndices,
+  buildMonthlyActivityBins,
+  buildNeuralLayout,
+  computeNeuralTimeBounds,
+  type ClusterGroupBy,
+  type MonthlyActivityBin,
+  type NeuralLayoutInput,
+  type NeuralLayoutMode,
+} from './neuralLayouts';
+import {
+  computeNeuralExposure,
+  createNeuralPointMaterial,
+  createNeuralTrailMaterial,
+  isNeuralPalette,
+  neuralPaletteColors,
+  sampleNeuralPalette,
+} from './neuralShaders';
+import { NeuralTimelineDock, type TimelineSpeed } from './NeuralTimelineDock';
 import { useNeuralProjection } from './useNeuralProjection';
 import { registerAmbient, type AmbientHandle } from '../../lib/ambient';
 import { usePrefersReducedMotion } from '../../utils/usePrefersReducedMotion';
@@ -55,6 +79,10 @@ export interface GraphNeural3DProps {
   neuralPalette?: NeuralPalette;
   /** Persist the Blocks dock toggle back into appearance settings. */
   onNeuralShowBlocksChange?: (value: boolean) => void;
+  /** Persist the Glow dock toggle back into appearance settings. */
+  onNeuralGlowChange?: (value: boolean) => void;
+  /** Persist the Palette dock selector back into appearance settings. */
+  onNeuralPaletteChange?: (value: NeuralPalette) => void;
   /** Switch back to the regular 3D link graph from the neural dock. */
   onSelectGraph3dStyle?: (style: 'regular' | 'neural') => void;
   /** Scene behind the graph; null or absent draws nothing. */
@@ -90,6 +118,28 @@ interface NeuralGrids {
   blocks: NeuralSpatialGrid | null;
   blockSource: Uint32Array;
   noteWorld: Float32Array;
+  blockWorld: Float32Array;
+}
+
+interface CloudBuffers {
+  noteGeometry: THREE.BufferGeometry;
+  notePosA: Float32Array;
+  notePosB: Float32Array;
+  blockGeometry: THREE.BufferGeometry | null;
+  blockParentPosA: Float32Array | null;
+  blockParentPosB: Float32Array | null;
+  blockSource: Uint32Array;
+  blockWorld: Float32Array;
+  binary: ParsedNeuralBinary;
+}
+
+interface TrailObjects {
+  line: THREE.Line;
+  geometry: THREE.BufferGeometry;
+  material: THREE.ShaderMaterial;
+  indices: Uint32Array;
+  posA: Float32Array;
+  posB: Float32Array;
 }
 
 interface ResetAnim {
@@ -97,6 +147,12 @@ interface ResetAnim {
   duration: number;
   fromPos: THREE.Vector3;
   fromTarget: THREE.Vector3;
+}
+
+interface MorphAnim {
+  start: number;
+  duration: number;
+  targetNotePos: Float32Array;
 }
 
 interface MaterialSet {
@@ -108,52 +164,15 @@ const CAMERA_FOV = 42;
 const HOME_POSITION = new THREE.Vector3(4.35, 2.0, 4.1);
 const HOME_TARGET = new THREE.Vector3(0, 0, 0);
 const REF_DISTANCE = HOME_POSITION.distanceTo(HOME_TARGET);
-const POSITION_SCALE = 2.2;
-const BLOCK_DELTA_SCALE = 0.5;
 const PICK_RADIUS_NOTE = 0.055;
 const PICK_RADIUS_BLOCK = 0.045;
+const MORPH_DURATION_MS = 650;
+const BASE_TIMELINE_DURATION_MS = 8000;
+const NO_LIMIT_TIME = 1e12;
 
-// Dark-background and light-background stops for each palette.
-const PALETTE_STOPS: Record<NeuralPalette, { dark: string[]; light: string[] }> = {
-  'prism-cyan': {
-    dark: ['#22d3ee', '#38bdf8', '#2dd4bf', '#60a5fa', '#67e8f9'],
-    light: ['#0e7490', '#0891b2', '#0284c7', '#0369a1', '#1d4ed8'],
-  },
-  'synapse-violet': {
-    dark: ['#8b5cf6', '#a855f7', '#c084fc', '#e879f9', '#818cf8'],
-    light: ['#6d28d9', '#7c3aed', '#9333ea', '#a21caf', '#4f46e5'],
-  },
-  emerald: {
-    dark: ['#10b981', '#34d399', '#2dd4bf', '#4ade80', '#6ee7b7'],
-    light: ['#047857', '#059669', '#0d9488', '#15803d', '#065f46'],
-  },
-  'solar-amber': {
-    dark: ['#f59e0b', '#fbbf24', '#fb923c', '#f97316', '#fde047'],
-    light: ['#b45309', '#c2410c', '#d97706', '#a16207', '#92400e'],
-  },
-  monochrome: {
-    dark: ['#cbd5e1', '#e2e8f0', '#f1f5f9', '#94a3b8', '#e5e7eb'],
-    light: ['#1f2937', '#374151', '#4b5563', '#6b7280', '#111827'],
-  },
-};
-
-const isNeuralPalette = (value: unknown): value is NeuralPalette =>
-  typeof value === 'string' && value in PALETTE_STOPS;
-
-const paletteColors = (palette: NeuralPalette, dark: boolean): THREE.Color[] => {
-  const key = isNeuralPalette(palette) ? palette : 'prism-cyan';
-  const stops = dark ? PALETTE_STOPS[key].dark : PALETTE_STOPS[key].light;
-  return stops.map((hex) => new THREE.Color(hex));
-};
-
-const samplePalette = (stops: THREE.Color[], t: number, out: THREE.Color): THREE.Color => {
-  const clamped = Math.min(0.9999, Math.max(0, Number.isFinite(t) ? t : 0.5));
-  const scaled = clamped * (stops.length - 1);
-  const index = Math.floor(scaled);
-  const frac = scaled - index;
-  const a = stops[index];
-  const b = stops[Math.min(stops.length - 1, index + 1)];
-  return out.copy(a).lerp(b, frac);
+const smoothstep01 = (t: number): number => {
+  const c = Math.max(0, Math.min(1, t));
+  return c * c * (3 - 2 * c);
 };
 
 const formatNeuralDate = (updatedAtSec: number): string => {
@@ -169,86 +188,16 @@ const formatNeuralDate = (updatedAtSec: number): string => {
   }
 };
 
-const POINT_VERTEX = /* glsl */ `
-uniform float uPixelRatio;
-uniform float uRefDist;
-uniform float uSize;
-uniform float uGlow;
-uniform float uHoverIndex;
-uniform float uActiveIndex;
-attribute vec3 aColor;
-attribute float aSize;
-attribute float aIndex;
-varying vec3 vColor;
-varying float vHover;
-varying float vActive;
-void main() {
-  vec4 mv = modelViewMatrix * vec4(position, 1.0);
-  float dist = max(0.5, -mv.z);
-  float isHover = step(abs(aIndex - uHoverIndex), 0.5);
-  float isActive = step(abs(aIndex - uActiveIndex), 0.5);
-  float size = aSize * uSize * (1.0 + isHover * 0.9 + isActive * 0.35 + uGlow * 0.35);
-  gl_PointSize = clamp(size * (uRefDist / dist) * uPixelRatio, 2.0, 48.0);
-  gl_Position = projectionMatrix * mv;
-  vColor = aColor;
-  vHover = isHover;
-  vActive = isActive;
-}
-`;
-
-const POINT_FRAGMENT = /* glsl */ `
-uniform float uGlow;
-uniform float uSharp;
-uniform float uOpacity;
-varying vec3 vColor;
-varying float vHover;
-varying float vActive;
-void main() {
-  vec2 c = (gl_PointCoord - 0.5) * 2.0;
-  float d = length(c);
-  if (d > 1.0) discard;
-  float aa = 0.06;
-  float disc = 1.0 - smoothstep(1.0 - aa, 1.0, d);
-  float inner = 1.0 - smoothstep(0.0, 1.0, d);
-  // Industrial: crisp flat disc with a sharp bright rim ring.
-  float rim = smoothstep(0.62, 0.72, d) * (1.0 - smoothstep(0.86, 0.96, d));
-  // Liquid Glass: soft translucent glass disc with a small specular point.
-  float glass = pow(max(0.0, 1.0 - d), 1.7);
-  vec3 col = vColor;
-  float alpha;
-  float highlight = clamp(vHover, 0.0, 1.0) * 0.3 + clamp(vActive, 0.0, 1.0) * 0.14;
-  if (uSharp > 0.5) {
-    col *= 0.86 + 0.34 * inner + uGlow * 0.65;
-    col = mix(col, vec3(1.0), rim * 0.32 + highlight);
-    alpha = disc * (0.78 + 0.18 * inner);
-  } else {
-    col *= 0.82 + 0.45 * glass + uGlow * 0.55;
-    float spec = smoothstep(0.42, 0.0, length(c - vec2(-0.26, 0.3)));
-    col = mix(col, vec3(1.0), spec * 0.34 + highlight);
-    alpha = disc * (0.38 + 0.52 * glass);
-  }
-  float halo = pow(max(0.0, 1.0 - d), 2.6) * uGlow;
-  col += vColor * halo * 0.9 + vec3(1.0) * halo * 0.12;
-  alpha += halo * 0.32;
-  if (alpha < 0.012) discard;
-  gl_FragColor = vec4(col, clamp(alpha * uOpacity, 0.0, 1.0));
-  #include <tonemapping_fragment>
-  #include <colorspace_fragment>
-}
-`;
-
-const clearGroup = (group: THREE.Group): void => {
-  for (let i = group.children.length - 1; i >= 0; i -= 1) {
-    const child = group.children[i];
-    group.remove(child);
-    const renderable = child as unknown as {
-      geometry?: { dispose?: () => void };
-      material?: { dispose?: () => void } | Array<{ dispose?: () => void }>;
-    };
-    renderable.geometry?.dispose?.();
-    const material = renderable.material;
-    if (Array.isArray(material)) material.forEach((entry) => entry.dispose?.());
-    else material?.dispose?.();
+const formatShortMonthYear = (timestampSec: number): string => {
+  if (!Number.isFinite(timestampSec) || timestampSec <= 0) return '';
+  try {
+    return new Date(timestampSec * 1000).toLocaleDateString(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+  } catch {
+    return '';
   }
 };
 
@@ -266,6 +215,8 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
   neuralGlow = false,
   neuralPalette = 'prism-cyan',
   onNeuralShowBlocksChange,
+  onNeuralGlowChange,
+  onNeuralPaletteChange,
   onSelectGraph3dStyle,
   backdrop = null,
   focusOverlay,
@@ -278,11 +229,43 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
 
   const isDark = themeMode === 'dark';
   const isGlass = themeStyle === 'gloss';
-  const palette = isNeuralPalette(neuralPalette) ? neuralPalette : 'prism-cyan';
   const activeNotePath = activeNote?.path ?? activeNote?.relativePath ?? null;
+
+  const [glowOverride, setGlowOverride] = useState<boolean | null>(null);
+  const [paletteOverride, setPaletteOverride] = useState<NeuralPalette | null>(null);
+  const [bloomFailed, setBloomFailed] = useState(false);
+
+  // Sync local overrides when controlled props change externally (e.g. Settings).
+  const glowPropMountedRef = useRef(false);
+  useEffect(() => {
+    if (!glowPropMountedRef.current) {
+      glowPropMountedRef.current = true;
+      return;
+    }
+    setGlowOverride(null);
+  }, [neuralGlow]);
+
+  const palettePropMountedRef = useRef(false);
+  useEffect(() => {
+    if (!palettePropMountedRef.current) {
+      palettePropMountedRef.current = true;
+      return;
+    }
+    setPaletteOverride(null);
+  }, [neuralPalette]);
+
+  const effectiveGlow = glowOverride ?? neuralGlow;
+  const effectivePalette: NeuralPalette = isNeuralPalette(paletteOverride ?? neuralPalette)
+    ? (paletteOverride ?? neuralPalette)
+    : 'prism-cyan';
+
+  // Bloom only engages when Neural Glow is enabled in dark mode, motion is
+  // allowed, and WebGL supports half-float render targets without errors.
+  const useBloom = effectiveGlow && isDark && !prefersReducedMotion && !bloomFailed;
 
   const {
     binary,
+    folderEntries,
     activeNoteIndex,
     loading,
     computing,
@@ -323,6 +306,15 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
   const [webglFailed, setWebglFailed] = useState(false);
   const [autoRotate, setAutoRotate] = useState(false);
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
+  const [layoutMode, setLayoutMode] = useState<NeuralLayoutMode>('galaxy');
+  const [clusterGroupBy, setClusterGroupBy] = useState<ClusterGroupBy>('folder');
+  const [isMorphing, setIsMorphing] = useState(false);
+  const [timelinePlaying, setTimelinePlaying] = useState(false);
+  const [timelineProgress, setTimelineProgress] = useState(1);
+  const [timelineSpeed, setTimelineSpeed] = useState<TimelineSpeed>(1);
+  const [activeMonthKey, setActiveMonthKey] = useState<string | null>(null);
+  const [activeFolderIdx, setActiveFolderIdx] = useState<number | null>(null);
+  const [renderedBlockCount, setRenderedBlockCount] = useState(0);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -332,11 +324,89 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
   const controlsRef = useRef<OrbitControls | null>(null);
   const contentGroupRef = useRef<THREE.Group | null>(null);
   const backdropRef = useRef<GraphBackdrop3D | null>(null);
+  const composerRef = useRef<EffectComposer | null>(null);
+  const bloomPassRef = useRef<UnrealBloomPass | null>(null);
+  const bloomFailedRef = useRef(false);
+  const useBloomRef = useRef(useBloom);
+  useBloomRef.current = useBloom;
   const ambientRef = useRef<AmbientHandle | null>(null);
   const gridsRef = useRef<NeuralGrids | null>(null);
+  const cloudRef = useRef<CloudBuffers | null>(null);
+  const trailRef = useRef<TrailObjects | null>(null);
   const materialsRef = useRef<MaterialSet>({ note: null, block: null });
   const resetAnimRef = useRef<ResetAnim | null>(null);
+  const morphAnimRef = useRef<MorphAnim | null>(null);
+  const currentMorphValueRef = useRef(0);
+  const currentWorldRef = useRef<Float32Array | null>(null);
   const hoverRef = useRef<PickHit | null>(null);
+  const layoutCacheRef = useRef<Map<string, Float32Array>>(new Map());
+  const layoutModeRef = useRef<NeuralLayoutMode>(layoutMode);
+  layoutModeRef.current = layoutMode;
+  const clusterGroupByRef = useRef<ClusterGroupBy>(clusterGroupBy);
+  clusterGroupByRef.current = clusterGroupBy;
+  const lastBuiltKeyRef = useRef<string | null>(null);
+
+  // Temporal / filter refs read directly by the ambient render loop & picker.
+  const binaryRef = useRef<ParsedNeuralBinary | null>(binary);
+  binaryRef.current = binary;
+  const timelinePlayingRef = useRef(timelinePlaying);
+  timelinePlayingRef.current = timelinePlaying;
+  const timelineProgressRef = useRef(timelineProgress);
+  const timelineSpeedRef = useRef<TimelineSpeed>(timelineSpeed);
+  timelineSpeedRef.current = timelineSpeed;
+  const lastReadoutCommitRef = useRef(0);
+
+  const timeBounds = useMemo(
+    () => (binary ? computeNeuralTimeBounds(binary.noteTimestampSec) : { minSec: 0, maxSec: 0, spanSec: 0, validCount: 0 }),
+    [binary],
+  );
+  const timeBoundsRef = useRef(timeBounds);
+  timeBoundsRef.current = timeBounds;
+
+  const monthlyBins = useMemo(
+    () => (binary ? buildMonthlyActivityBins(binary.noteTimestampSec) : []),
+    [binary],
+  );
+
+  const activeMonthBin = useMemo(
+    () => (activeMonthKey ? monthlyBins.find((bin) => bin.key === activeMonthKey) ?? null : null),
+    [activeMonthKey, monthlyBins],
+  );
+  const activeMonthBinRef = useRef<MonthlyActivityBin | null>(activeMonthBin);
+  activeMonthBinRef.current = activeMonthBin;
+  const activeFolderIdxRef = useRef<number | null>(activeFolderIdx);
+  activeFolderIdxRef.current = activeFolderIdx;
+
+  // Derived fallback folder list if `get_neural_folders` returned empty but the
+  // binary itself carries notes with folder indices.
+  const dockFolders = useMemo(() => {
+    if (folderEntries.length > 0) return folderEntries;
+    if (!binary || binary.noteCount === 0 || binary.folderCount === 0) return [];
+    const counts = new Uint32Array(binary.folderCount);
+    for (let i = 0; i < binary.noteCount; i += 1) {
+      const idx = binary.noteFolderIdx[i];
+      if (idx < binary.folderCount) counts[idx] += 1;
+    }
+    const items = [];
+    for (let f = 0; f < binary.folderCount; f += 1) {
+      if (counts[f] > 0) {
+        items.push({ index: f, path: `Folder ${f}`, name: `Folder ${f}`, count: counts[f] });
+      }
+    }
+    return items;
+  }, [folderEntries, binary]);
+
+  // Clear cached layout buffers and stale filters when the binary snapshot changes.
+  useEffect(() => {
+    layoutCacheRef.current.clear();
+    lastBuiltKeyRef.current = null;
+    setActiveMonthKey((prev) =>
+      prev && monthlyBins.some((bin) => bin.key === prev) ? prev : null,
+    );
+    if (binary && activeFolderIdx !== null && activeFolderIdx >= binary.folderCount) {
+      setActiveFolderIdx(null);
+    }
+  }, [binary, monthlyBins, activeFolderIdx]);
 
   const invalidate = useCallback(() => ambientRef.current?.invalidate(), []);
 
@@ -356,11 +426,157 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
   const backdropPropRef = useRef(backdrop);
   backdropPropRef.current = backdrop;
 
+  const getOrBuildLayout = useCallback(
+    (source: ParsedNeuralBinary, mode: NeuralLayoutMode, groupBy: ClusterGroupBy): Float32Array => {
+      const key = `${source.projectionVersion}:${source.noteCount}:${mode}:${mode === 'clusters' ? groupBy : 'na'}`;
+      const cached = layoutCacheRef.current.get(key);
+      if (cached) return cached;
+      const layoutInput: NeuralLayoutInput = {
+        noteCount: source.noteCount,
+        noteXYZ: source.noteXYZ,
+        noteFolderIdx: source.noteFolderIdx,
+        noteTimestampSec: source.noteTimestampSec,
+        folderCount: source.folderCount,
+      };
+      const built = buildNeuralLayout(mode, layoutInput, groupBy);
+      layoutCacheRef.current.set(key, built);
+      return built;
+    },
+    [],
+  );
+
+  // Sync temporal & folder uniforms directly to all active GPU materials.
+  const syncFilterUniforms = useCallback(() => {
+    const bounds = timeBoundsRef.current;
+    const progressVal = timelineProgressRef.current;
+    const playing = timelinePlayingRef.current;
+    const cutoffActive = bounds.spanSec > 0 && progressVal < 0.9999;
+    const cutoffRel = cutoffActive ? progressVal * bounds.spanSec : NO_LIMIT_TIME;
+    const arrivalWindow = playing && cutoffActive ? Math.max(86400, bounds.spanSec * 0.08) : 0;
+
+    const month = activeMonthBinRef.current;
+    const windowActive = month !== null && bounds.validCount > 0;
+    const windowStartRel = windowActive ? month.startSec - bounds.minSec : 0;
+    const windowEndRel = windowActive ? month.endSec - bounds.minSec : NO_LIMIT_TIME;
+
+    const folderVal = activeFolderIdxRef.current !== null ? activeFolderIdxRef.current : -1;
+
+    const mats = [materialsRef.current.note, materialsRef.current.block];
+    for (const mat of mats) {
+      if (!mat) continue;
+      mat.uniforms.uCutoffActive.value = cutoffActive ? 1 : 0;
+      mat.uniforms.uCutoffTime.value = cutoffRel;
+      mat.uniforms.uArrivalWindow.value = arrivalWindow;
+      mat.uniforms.uWindowActive.value = windowActive ? 1 : 0;
+      mat.uniforms.uWindowStart.value = windowStartRel;
+      mat.uniforms.uWindowEnd.value = windowEndRel;
+      mat.uniforms.uActiveFolderIdx.value = folderVal;
+    }
+    const trailMat = trailRef.current?.material;
+    if (trailMat) {
+      trailMat.uniforms.uCutoffActive.value = cutoffActive ? 1 : 0;
+      trailMat.uniforms.uCutoffTime.value = cutoffRel;
+      trailMat.uniforms.uWindowActive.value = windowActive ? 1 : 0;
+      trailMat.uniforms.uWindowStart.value = windowStartRel;
+      trailMat.uniforms.uWindowEnd.value = windowEndRel;
+    }
+  }, []);
+
+  // Commit finished morph positions to attribute A, reset uMorph to 0, and
+  // rebuild the spatial voxel grids for accurate picking in the new layout.
+  const commitMorphTarget = useCallback((targetNotePos: Float32Array) => {
+    const cloud = cloudRef.current;
+    if (!cloud) return;
+
+    cloud.notePosA.set(targetNotePos);
+    cloud.notePosB.set(targetNotePos);
+    (cloud.noteGeometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+    (cloud.noteGeometry.getAttribute('aPosB') as THREE.BufferAttribute).needsUpdate = true;
+    cloud.noteGeometry.computeBoundingSphere();
+
+    if (
+      cloud.blockGeometry &&
+      cloud.blockParentPosA &&
+      cloud.blockParentPosB &&
+      cloud.blockSource.length > 0
+    ) {
+      cloud.blockParentPosA.set(cloud.blockParentPosB);
+      (cloud.blockGeometry.getAttribute('aParentPosA') as THREE.BufferAttribute).needsUpdate = true;
+      buildBlockWorldPositions(
+        targetNotePos,
+        cloud.binary.blockParentIdx,
+        cloud.binary.blockDeltaXYZ,
+        cloud.blockSource,
+        cloud.blockWorld,
+      );
+      (cloud.blockGeometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+      cloud.blockGeometry.computeBoundingSphere();
+    }
+
+    const trail = trailRef.current;
+    if (trail) {
+      trail.posA.set(trail.posB);
+      (trail.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+      trail.geometry.computeBoundingSphere();
+      trail.material.uniforms.uMorph.value = 0;
+    }
+
+    if (materialsRef.current.note) materialsRef.current.note.uniforms.uMorph.value = 0;
+    if (materialsRef.current.block) materialsRef.current.block.uniforms.uMorph.value = 0;
+    currentMorphValueRef.current = 0;
+    currentWorldRef.current = targetNotePos;
+
+    const noteGrid = buildNeuralSpatialGrid(targetNotePos, PICK_RADIUS_NOTE);
+    const blockGrid =
+      cloud.blockSource.length > 0
+        ? buildNeuralSpatialGrid(cloud.blockWorld, PICK_RADIUS_BLOCK)
+        : null;
+    gridsRef.current = {
+      notes: noteGrid,
+      blocks: blockGrid,
+      blockSource: cloud.blockSource,
+      noteWorld: targetNotePos,
+      blockWorld: cloud.blockWorld,
+    };
+  }, []);
+
+  const commitMorphTargetRef = useRef(commitMorphTarget);
+  commitMorphTargetRef.current = commitMorphTarget;
+  const syncFilterUniformsRef = useRef(syncFilterUniforms);
+  syncFilterUniformsRef.current = syncFilterUniforms;
+
+  // Bake current interpolated position into A before starting a new morph mid-flight.
+  const bakeCurrentMorph = useCallback(() => {
+    const cloud = cloudRef.current;
+    const m = smoothstep01(currentMorphValueRef.current);
+    if (!cloud || m <= 0.0001) return;
+    const oneMinus = 1 - m;
+    for (let i = 0; i < cloud.notePosA.length; i += 1) {
+      cloud.notePosA[i] = cloud.notePosA[i] * oneMinus + cloud.notePosB[i] * m;
+    }
+    (cloud.noteGeometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+    if (cloud.blockGeometry && cloud.blockParentPosA && cloud.blockParentPosB) {
+      for (let i = 0; i < cloud.blockParentPosA.length; i += 1) {
+        cloud.blockParentPosA[i] =
+          cloud.blockParentPosA[i] * oneMinus + cloud.blockParentPosB[i] * m;
+      }
+      (cloud.blockGeometry.getAttribute('aParentPosA') as THREE.BufferAttribute).needsUpdate = true;
+    }
+    const trail = trailRef.current;
+    if (trail) {
+      for (let i = 0; i < trail.posA.length; i += 1) {
+        trail.posA[i] = trail.posA[i] * oneMinus + trail.posB[i] * m;
+      }
+      (trail.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+    }
+    currentMorphValueRef.current = 0;
+  }, []);
+
   useEffect(() => {
     if (autoRotateOnLoad && !prefersReducedMotion) setAutoRotate(true);
   }, [autoRotateOnLoad, prefersReducedMotion]);
 
-  // ── WebGL scene, controls, ambient loop, picking and pointer events ────────
+  // ── WebGL scene, controls, bloom composer, ambient loop & picking ─────────
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
@@ -416,6 +632,41 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
     controlsRef.current = controls;
     contentGroupRef.current = contentGroup;
 
+    // HDR half-resolution bloom composer (mirrors GraphBrain3D.tsx fallback).
+    bloomFailedRef.current = false;
+    composerRef.current = null;
+    bloomPassRef.current = null;
+    try {
+      const gl = renderer.getContext();
+      const canRenderHalfFloat = !!(
+        gl.getExtension('EXT_color_buffer_float') ||
+        gl.getExtension('EXT_color_buffer_half_float')
+      );
+      if (canRenderHalfFloat) {
+        const composer = new EffectComposer(renderer);
+        composer.addPass(new RenderPass(scene, camera));
+        const bloomPass = new UnrealBloomPass(
+          new THREE.Vector2(1, 1),
+          0.62,
+          0.46,
+          0.34,
+        );
+        composer.addPass(bloomPass);
+        composer.addPass(new OutputPass());
+        composerRef.current = composer;
+        bloomPassRef.current = bloomPass;
+      } else {
+        bloomFailedRef.current = true;
+        setBloomFailed(true);
+      }
+    } catch (err) {
+      composerRef.current = null;
+      bloomPassRef.current = null;
+      bloomFailedRef.current = true;
+      setBloomFailed(true);
+      console.warn('[neural] HDR bloom unavailable; rendering directly.', err);
+    }
+
     const sky = new GraphBackdrop3D(invalidate, true);
     backdropRef.current = sky;
     scene.add(sky.group);
@@ -426,6 +677,21 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
       const w = Math.max(1, Math.round(width));
       const h = Math.max(1, Math.round(height));
       renderer.setSize(w, h, false);
+      const composer = composerRef.current;
+      const bloomPass = bloomPassRef.current;
+      if (composer && !bloomFailedRef.current) {
+        try {
+          composer.setSize(w, h);
+          // Half-resolution bloom target keeps GPU cost low at high note counts.
+          bloomPass?.setSize(Math.max(1, Math.floor(w / 2)), Math.max(1, Math.floor(h / 2)));
+        } catch (err) {
+          bloomFailedRef.current = true;
+          composerRef.current = null;
+          bloomPassRef.current = null;
+          setBloomFailed(true);
+          console.warn('[neural] Bloom resize failed; falling back to direct rendering.', err);
+        }
+      }
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
     };
@@ -445,12 +711,32 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
     });
     if (containerRef.current) resizeObserver.observe(containerRef.current);
 
-    // ── Ray picking over the spatial voxel grids ────────────────────────────
+    // ── Ray picking over the spatial voxel grids (skips hidden points) ──────
     const raycaster = new THREE.Raycaster();
     const ndc = new THREE.Vector2();
+    const isNoteVisible = (noteIndex: number): boolean => {
+      const src = binaryRef.current;
+      if (!src || noteIndex < 0 || noteIndex >= src.noteCount) return false;
+      const bounds = timeBoundsRef.current;
+      const ts = src.noteTimestampSec[noteIndex] ?? 0;
+      const progressVal = timelineProgressRef.current;
+      if (bounds.spanSec > 0 && progressVal < 0.9999) {
+        const cutoffSec = bounds.minSec + progressVal * bounds.spanSec;
+        if (!Number.isFinite(ts) || ts <= 0 || ts > cutoffSec) return false;
+      }
+      const month = activeMonthBinRef.current;
+      if (month && bounds.validCount > 0) {
+        if (!Number.isFinite(ts) || ts <= 0 || ts < month.startSec || ts >= month.endSec) {
+          return false;
+        }
+      }
+      return true;
+    };
+
     const pickHit = (clientX: number, clientY: number): PickHit | null => {
       const grids = gridsRef.current;
-      if (!grids) return null;
+      const src = binaryRef.current;
+      if (!grids || !src) return null;
       const rect = canvas.getBoundingClientRect();
       if (rect.width < 1 || rect.height < 1) return null;
       if (
@@ -474,7 +760,17 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
       const maxDistance = raycaster.far;
       let best: PickHit | null = null;
 
-      const noteHit = pickNeuralPoint(grids.notes, originArr, dirArr, maxDistance);
+      const filterActive =
+        (timeBoundsRef.current.spanSec > 0 && timelineProgressRef.current < 0.9999) ||
+        activeMonthBinRef.current !== null;
+
+      const noteHit = pickNeuralPoint(
+        grids.notes,
+        originArr,
+        dirArr,
+        maxDistance,
+        filterActive ? isNoteVisible : undefined,
+      );
       if (noteHit) {
         best = {
           kind: 'note',
@@ -484,7 +780,18 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
         };
       }
       if (grids.blocks && grids.blocks.count > 0) {
-        const blockHit = pickNeuralPoint(grids.blocks, originArr, dirArr, maxDistance);
+        const blockHit = pickNeuralPoint(
+          grids.blocks,
+          originArr,
+          dirArr,
+          maxDistance,
+          filterActive
+            ? (localIdx) => {
+                const b = grids.blockSource[localIdx];
+                return b !== undefined && isNoteVisible(src.blockParentIdx[b]);
+              }
+            : undefined,
+        );
         if (blockHit) {
           const sourceIndex = grids.blockSource[blockHit.index] ?? blockHit.index;
           if (!best || blockHit.distanceSq < best.distanceSq) {
@@ -631,8 +938,10 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
     canvas.addEventListener('contextmenu', onContextMenu);
 
     // ── Draw-on-demand frame via the shared ambient scheduler ───────────────
-    const frame = (now: number, _dt: number, _energy: number) => {
+    const frame = (now: number, dt: number, _energy: number) => {
       let moving = false;
+
+      // 1. Camera reset animation.
       const anim = resetAnimRef.current;
       if (anim) {
         const t = Math.min(1, Math.max(0, (now - anim.start) / anim.duration));
@@ -642,11 +951,75 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
         if (t >= 1) resetAnimRef.current = null;
         moving = true;
       }
+
+      // 2. GPU vertex-shader layout morph (0 ms CPU buffer uploads per frame).
+      const morph = morphAnimRef.current;
+      if (morph) {
+        const t = Math.min(1, Math.max(0, (now - morph.start) / morph.duration));
+        currentMorphValueRef.current = t;
+        if (materialsRef.current.note) materialsRef.current.note.uniforms.uMorph.value = t;
+        if (materialsRef.current.block) materialsRef.current.block.uniforms.uMorph.value = t;
+        if (trailRef.current) trailRef.current.material.uniforms.uMorph.value = t;
+        if (t >= 1) {
+          const target = morph.targetNotePos;
+          morphAnimRef.current = null;
+          commitMorphTargetRef.current(target);
+          setIsMorphing(false);
+        } else {
+          moving = true;
+        }
+      }
+
+      // 3. Chronological timeline replay (direct GPU uniform update).
+      if (timelinePlayingRef.current) {
+        const bounds = timeBoundsRef.current;
+        if (bounds.spanSec <= 0) {
+          timelinePlayingRef.current = false;
+          setTimelinePlaying(false);
+        } else {
+          const clampedDt = Math.min(100, Math.max(0, dt));
+          const step = (clampedDt / BASE_TIMELINE_DURATION_MS) * timelineSpeedRef.current;
+          const next = Math.min(1, timelineProgressRef.current + step);
+          timelineProgressRef.current = next;
+          if (next >= 1) {
+            timelinePlayingRef.current = false;
+            syncFilterUniformsRef.current();
+            setTimelineProgress(1);
+            setTimelinePlaying(false);
+          } else {
+            syncFilterUniformsRef.current();
+            if (now - lastReadoutCommitRef.current >= 80) {
+              lastReadoutCommitRef.current = now;
+              setTimelineProgress(next);
+            }
+            moving = true;
+          }
+        }
+      }
+
+      // 4. Orbit auto-rotate & damping.
       const wantAuto = autoRotateRef.current && !reduceMotionRef.current;
       controls.autoRotate = wantAuto;
       if (wantAuto) moving = true;
       if (controls.update()) moving = true;
-      renderer.render(scene, camera);
+
+      // 5. Render: direct pass by default, half-res HDR bloom composer when Glow is on.
+      const activeComposer = composerRef.current;
+      if (useBloomRef.current && activeComposer && !bloomFailedRef.current) {
+        try {
+          activeComposer.render();
+        } catch (err) {
+          bloomFailedRef.current = true;
+          composerRef.current = null;
+          bloomPassRef.current = null;
+          setBloomFailed(true);
+          console.warn('[neural] Bloom render failed; falling back to direct rendering.', err);
+          renderer.render(scene, camera);
+        }
+      } else {
+        renderer.render(scene, camera);
+      }
+
       return moving;
     };
 
@@ -672,6 +1045,8 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
       canvas.removeEventListener('pointercancel', onPointerCancel);
       canvas.removeEventListener('contextmenu', onContextMenu);
       sky.dispose();
+      composerRef.current = null;
+      bloomPassRef.current = null;
       controls.dispose();
       renderer.dispose();
       try {
@@ -681,8 +1056,11 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
       }
       if (canvas.parentElement === host) host.removeChild(canvas);
       resetAnimRef.current = null;
+      morphAnimRef.current = null;
       hoverRef.current = null;
       gridsRef.current = null;
+      cloudRef.current = null;
+      trailRef.current = null;
       materialsRef.current = { note: null, block: null };
       rendererRef.current = null;
       sceneRef.current = null;
@@ -699,101 +1077,123 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
     if (!group || webglFailed) return;
     if (!binary || binary.noteCount === 0) {
       gridsRef.current = null;
+      cloudRef.current = null;
       materialsRef.current = { note: null, block: null };
+      setRenderedBlockCount(0);
       invalidate();
       return;
     }
 
     const noteCount = binary.noteCount;
-    const noteWorld = new Float32Array(noteCount * 3);
-    for (let i = 0; i < noteCount * 3; i += 1) {
-      const value = binary.noteXYZ[i];
-      noteWorld[i] = Number.isFinite(value) ? value * POSITION_SCALE : 0;
-    }
-    const noteGrid = buildNeuralSpatialGrid(noteWorld, PICK_RADIUS_NOTE);
+    const baseLayout = getOrBuildLayout(
+      binary,
+      layoutModeRef.current,
+      clusterGroupByRef.current,
+    );
+    const notePosA = new Float32Array(baseLayout);
+    const notePosB = new Float32Array(baseLayout);
+    const noteGrid = buildNeuralSpatialGrid(notePosA, PICK_RADIUS_NOTE);
 
-    // Optional block satellites are computed once: parent note position plus
-    // the cached local semantic delta. No per-frame uploads.
-    const blockLocal: number[] = [];
-    const blockWorldList: number[] = [];
+    // Relative timestamps in seconds avoid float32 precision loss around 1.7e9.
+    const originSec = timeBounds.minSec;
+    const noteTimestamps = new Float32Array(noteCount);
+    const noteFolderFloats = new Float32Array(noteCount);
+    for (let i = 0; i < noteCount; i += 1) {
+      const ts = binary.noteTimestampSec[i] ?? 0;
+      noteTimestamps[i] = Number.isFinite(ts) && ts > 0 ? ts - originSec : -1;
+      noteFolderFloats[i] = binary.noteFolderIdx[i] ?? 0;
+    }
+
+    // Optional block satellites carry parent positions A/B and local delta so
+    // layout morphing runs 100% in the vertex shader with zero per-frame uploads.
+    const blockLocalList: number[] = [];
     if (includeBlocks && binary.blockCount > 0) {
       for (let b = 0; b < binary.blockCount; b += 1) {
         const parent = binary.blockParentIdx[b];
         if (!Number.isFinite(parent) || parent >= noteCount) continue;
-        const px = noteWorld[parent * 3];
-        const py = noteWorld[parent * 3 + 1];
-        const pz = noteWorld[parent * 3 + 2];
-        const dx = binary.blockDeltaXYZ[b * 3];
-        const dy = binary.blockDeltaXYZ[b * 3 + 1];
-        const dz = binary.blockDeltaXYZ[b * 3 + 2];
-        blockLocal.push(b);
-        blockWorldList.push(
-          px + (Number.isFinite(dx) ? dx : 0) * BLOCK_DELTA_SCALE,
-          py + (Number.isFinite(dy) ? dy : 0) * BLOCK_DELTA_SCALE,
-          pz + (Number.isFinite(dz) ? dz : 0) * BLOCK_DELTA_SCALE,
-        );
+        blockLocalList.push(b);
       }
     }
-    const blockCount = blockLocal.length;
-    const blockWorld = new Float32Array(blockWorldList);
-    const blockSource = Uint32Array.from(blockLocal);
-    const blockGrid = blockCount > 0 ? buildNeuralSpatialGrid(blockWorld, PICK_RADIUS_BLOCK) : null;
+    const blockCount = blockLocalList.length;
+    const blockSource = Uint32Array.from(blockLocalList);
+    const blockWorld =
+      blockCount > 0
+        ? buildBlockWorldPositions(notePosA, binary.blockParentIdx, binary.blockDeltaXYZ, blockSource)
+        : new Float32Array(0);
+    const blockGrid =
+      blockCount > 0 ? buildNeuralSpatialGrid(blockWorld, PICK_RADIUS_BLOCK) : null;
+    setRenderedBlockCount(blockCount);
 
-    const stops = paletteColors(palette, isDark);
+    const stops = neuralPaletteColors(effectivePalette, isDark);
     const folderCount = binary.folderCount;
     const tempColor = new THREE.Color();
+    const exposure = computeNeuralExposure(noteCount, effectiveGlow);
+
+    if (bloomPassRef.current) {
+      bloomPassRef.current.strength = exposure.bloomStrength;
+      bloomPassRef.current.radius = exposure.bloomRadius;
+      bloomPassRef.current.threshold = exposure.bloomThreshold;
+    }
+    if (rendererRef.current) {
+      rendererRef.current.toneMappingExposure = useBloom ? exposure.toneMappingExposure : 1.0;
+    }
 
     const noteColors = new Float32Array(noteCount * 3);
     const noteSizes = new Float32Array(noteCount);
     const noteIndices = new Float32Array(noteCount);
+    // Density-aware point size scaling keeps 10k+ clouds crisp instead of blown out.
+    const baseNoteSize =
+      noteCount > 2000
+        ? Math.max(4.4, 8.2 / Math.pow(noteCount / 1000, 0.22))
+        : 8.2;
     for (let i = 0; i < noteCount; i += 1) {
       const folderIdx = binary.noteFolderIdx[i] ?? 0;
       const folderT = folderCount > 1 ? (folderIdx % folderCount) / (folderCount - 1) : 0.35;
       const degree = binary.noteDegree[i] ?? 0;
-      samplePalette(stops, folderT, tempColor);
+      sampleNeuralPalette(stops, folderT, tempColor);
       noteColors[i * 3] = tempColor.r;
       noteColors[i * 3 + 1] = tempColor.g;
       noteColors[i * 3 + 2] = tempColor.b;
-      noteSizes[i] = 8.2 + Math.min(3.6, Math.log2(1 + degree) * 0.9);
+      noteSizes[i] = baseNoteSize + Math.min(3.4, Math.log2(1 + degree) * 0.8);
       noteIndices[i] = i;
     }
 
     const noteGeometry = new THREE.BufferGeometry();
-    noteGeometry.setAttribute('position', new THREE.BufferAttribute(noteWorld, 3));
+    noteGeometry.setAttribute('position', new THREE.BufferAttribute(notePosA, 3));
+    noteGeometry.setAttribute('aPosB', new THREE.BufferAttribute(notePosB, 3));
     noteGeometry.setAttribute('aColor', new THREE.BufferAttribute(noteColors, 3));
     noteGeometry.setAttribute('aSize', new THREE.BufferAttribute(noteSizes, 1));
     noteGeometry.setAttribute('aIndex', new THREE.BufferAttribute(noteIndices, 1));
+    noteGeometry.setAttribute('aTimestamp', new THREE.BufferAttribute(noteTimestamps, 1));
+    noteGeometry.setAttribute('aFolderIdx', new THREE.BufferAttribute(noteFolderFloats, 1));
     noteGeometry.computeBoundingSphere();
 
-    const makeMaterial = (
-      sharp: number,
-      hoverIndex: number,
-      activeIndex: number,
-    ): THREE.ShaderMaterial =>
-      new THREE.ShaderMaterial({
-        uniforms: {
-          uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 1.5) },
-          uRefDist: { value: REF_DISTANCE },
-          uSize: { value: 1 },
-          uGlow: { value: neuralGlow ? 1 : 0 },
-          uSharp: { value: sharp },
-          uOpacity: { value: 1 },
-          uHoverIndex: { value: hoverIndex },
-          uActiveIndex: { value: activeIndex },
-        },
-        vertexShader: POINT_VERTEX,
-        fragmentShader: POINT_FRAGMENT,
-        transparent: true,
-        depthWrite: false,
-        depthTest: true,
-        blending: neuralGlow && isDark ? THREE.AdditiveBlending : THREE.NormalBlending,
-      });
+    const bounds = timeBoundsRef.current;
+    const progressVal = timelineProgressRef.current;
+    const cutoffActive = bounds.spanSec > 0 && progressVal < 0.9999;
+    const month = activeMonthBinRef.current;
+    const windowActive = month !== null && bounds.validCount > 0;
 
-    const noteMaterial = makeMaterial(
-      isGlass ? 0 : 1,
-      -1,
-      activeIndexRef.current ?? -1,
-    );
+    const uniformBase = {
+      pixelRatio: Math.min(window.devicePixelRatio || 1, 1.5),
+      refDist: REF_DISTANCE,
+      sharp: isGlass ? 0 : 1,
+      glow: effectiveGlow,
+      isDark,
+      hdrOutput: useBloom,
+      hoverIndex: -1,
+      activeIndex: activeIndexRef.current ?? -1,
+      exposure,
+      cutoffActive,
+      cutoffTime: cutoffActive ? progressVal * bounds.spanSec : NO_LIMIT_TIME,
+      arrivalWindow: timelinePlayingRef.current && cutoffActive ? Math.max(86400, bounds.spanSec * 0.08) : 0,
+      windowActive,
+      windowStart: windowActive ? month.startSec - bounds.minSec : 0,
+      windowEnd: windowActive ? month.endSec - bounds.minSec : NO_LIMIT_TIME,
+      activeFolderIdx: activeFolderIdxRef.current !== null ? activeFolderIdxRef.current : -1,
+    };
+
+    const noteMaterial = createNeuralPointMaterial(false, uniformBase);
     const notePoints = new THREE.Points(noteGeometry, noteMaterial);
     notePoints.frustumCulled = false;
     notePoints.renderOrder = 2;
@@ -802,40 +1202,97 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
     let blockGeometry: THREE.BufferGeometry | null = null;
     let blockMaterial: THREE.ShaderMaterial | null = null;
     let blockPoints: THREE.Points | null = null;
+    let blockParentPosA: Float32Array | null = null;
+    let blockParentPosB: Float32Array | null = null;
+
     if (blockCount > 0 && blockGrid) {
+      blockParentPosA = new Float32Array(blockCount * 3);
+      blockParentPosB = new Float32Array(blockCount * 3);
+      const blockDeltaAttr = new Float32Array(blockCount * 3);
       const blockColors = new Float32Array(blockCount * 3);
       const blockSizes = new Float32Array(blockCount);
       const blockIndices = new Float32Array(blockCount);
+      const blockTimestamps = new Float32Array(blockCount);
+      const blockFolders = new Float32Array(blockCount);
       const white = new THREE.Color(1, 1, 1);
+      const blockSizeBase = noteCount > 2000 ? 3.2 : 5.2;
+
       for (let j = 0; j < blockCount; j += 1) {
-        const parent = binary.blockParentIdx[blockLocal[j]];
+        const b = blockSource[j];
+        const parent = binary.blockParentIdx[b];
+        const p3 = parent * 3;
+        const j3 = j * 3;
+        const b3 = b * 3;
+        blockParentPosA[j3] = notePosA[p3];
+        blockParentPosA[j3 + 1] = notePosA[p3 + 1];
+        blockParentPosA[j3 + 2] = notePosA[p3 + 2];
+        blockParentPosB[j3] = notePosA[p3];
+        blockParentPosB[j3 + 1] = notePosA[p3 + 1];
+        blockParentPosB[j3 + 2] = notePosA[p3 + 2];
+        const dx = binary.blockDeltaXYZ[b3];
+        const dy = binary.blockDeltaXYZ[b3 + 1];
+        const dz = binary.blockDeltaXYZ[b3 + 2];
+        blockDeltaAttr[j3] = (Number.isFinite(dx) ? dx : 0) * 0.5;
+        blockDeltaAttr[j3 + 1] = (Number.isFinite(dy) ? dy : 0) * 0.5;
+        blockDeltaAttr[j3 + 2] = (Number.isFinite(dz) ? dz : 0) * 0.5;
+
         const folderIdx = binary.noteFolderIdx[parent] ?? 0;
         const folderT = folderCount > 1 ? (folderIdx % folderCount) / (folderCount - 1) : 0.35;
-        samplePalette(stops, folderT, tempColor).lerp(white, 0.42);
-        blockColors[j * 3] = tempColor.r;
-        blockColors[j * 3 + 1] = tempColor.g;
-        blockColors[j * 3 + 2] = tempColor.b;
-        blockSizes[j] = 5.2;
+        sampleNeuralPalette(stops, folderT, tempColor).lerp(white, 0.42);
+        blockColors[j3] = tempColor.r;
+        blockColors[j3 + 1] = tempColor.g;
+        blockColors[j3 + 2] = tempColor.b;
+        blockSizes[j] = blockSizeBase;
         blockIndices[j] = j;
+        blockTimestamps[j] = noteTimestamps[parent];
+        blockFolders[j] = folderIdx;
       }
+
       blockGeometry = new THREE.BufferGeometry();
       blockGeometry.setAttribute('position', new THREE.BufferAttribute(blockWorld, 3));
+      blockGeometry.setAttribute('aParentPosA', new THREE.BufferAttribute(blockParentPosA, 3));
+      blockGeometry.setAttribute('aParentPosB', new THREE.BufferAttribute(blockParentPosB, 3));
+      blockGeometry.setAttribute('aBlockDelta', new THREE.BufferAttribute(blockDeltaAttr, 3));
       blockGeometry.setAttribute('aColor', new THREE.BufferAttribute(blockColors, 3));
       blockGeometry.setAttribute('aSize', new THREE.BufferAttribute(blockSizes, 1));
       blockGeometry.setAttribute('aIndex', new THREE.BufferAttribute(blockIndices, 1));
+      blockGeometry.setAttribute('aTimestamp', new THREE.BufferAttribute(blockTimestamps, 1));
+      blockGeometry.setAttribute('aFolderIdx', new THREE.BufferAttribute(blockFolders, 1));
       blockGeometry.computeBoundingSphere();
-      blockMaterial = makeMaterial(isGlass ? 0 : 1, -1, -1);
+
+      blockMaterial = createNeuralPointMaterial(true, {
+        ...uniformBase,
+        activeIndex: -1,
+      });
       blockPoints = new THREE.Points(blockGeometry, blockMaterial);
       blockPoints.frustumCulled = false;
       blockPoints.renderOrder = 3;
       group.add(blockPoints);
     }
 
+    cloudRef.current = {
+      noteGeometry,
+      notePosA,
+      notePosB,
+      blockGeometry,
+      blockParentPosA,
+      blockParentPosB,
+      blockSource,
+      blockWorld,
+      binary,
+    };
+    currentWorldRef.current = notePosA;
+    currentMorphValueRef.current = 0;
+    morphAnimRef.current = null;
+    setIsMorphing(false);
+    lastBuiltKeyRef.current = `${layoutModeRef.current}:${clusterGroupByRef.current}`;
+
     gridsRef.current = {
       notes: noteGrid,
       blocks: blockGrid,
       blockSource,
-      noteWorld,
+      noteWorld: notePosA,
+      blockWorld,
     };
     materialsRef.current = { note: noteMaterial, block: blockMaterial };
     hoverRef.current = null;
@@ -854,17 +1311,217 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
       if (materialsRef.current.note === noteMaterial) materialsRef.current.note = null;
       if (materialsRef.current.block === blockMaterial) materialsRef.current.block = null;
       if (gridsRef.current?.notes === noteGrid) gridsRef.current = null;
+      if (cloudRef.current?.noteGeometry === noteGeometry) cloudRef.current = null;
     };
   }, [
     binary,
     includeBlocks,
-    palette,
+    effectivePalette,
     isDark,
     isGlass,
-    neuralGlow,
+    effectiveGlow,
+    useBloom,
     webglFailed,
+    timeBounds.minSec,
+    getOrBuildLayout,
     invalidate,
   ]);
+
+  // ── Trigger GPU vertex-shader morph when layoutMode or clusterGroupBy changes
+  useEffect(() => {
+    const cloud = cloudRef.current;
+    if (!binary || !cloud || cloud.binary !== binary || webglFailed) return;
+    const nextKey = `${layoutMode}:${clusterGroupBy}`;
+    if (lastBuiltKeyRef.current === nextKey) return;
+    lastBuiltKeyRef.current = nextKey;
+
+    const targetNotePos = getOrBuildLayout(binary, layoutMode, clusterGroupBy);
+
+    if (reduceMotionRef.current) {
+      morphAnimRef.current = null;
+      setIsMorphing(false);
+      cloud.notePosB.set(targetNotePos);
+      if (cloud.blockParentPosB) {
+        for (let j = 0; j < cloud.blockSource.length; j += 1) {
+          const parent = binary.blockParentIdx[cloud.blockSource[j]];
+          const p3 = parent * 3;
+          const j3 = j * 3;
+          cloud.blockParentPosB[j3] = targetNotePos[p3];
+          cloud.blockParentPosB[j3 + 1] = targetNotePos[p3 + 1];
+          cloud.blockParentPosB[j3 + 2] = targetNotePos[p3 + 2];
+        }
+      }
+      const trail = trailRef.current;
+      if (trail) {
+        for (let k = 0; k < trail.indices.length; k += 1) {
+          const ni3 = trail.indices[k] * 3;
+          const k3 = k * 3;
+          trail.posB[k3] = targetNotePos[ni3];
+          trail.posB[k3 + 1] = targetNotePos[ni3 + 1];
+          trail.posB[k3 + 2] = targetNotePos[ni3 + 2];
+        }
+      }
+      commitMorphTarget(targetNotePos);
+      invalidate();
+      return;
+    }
+
+    // If interrupting a morph in flight, bake current interpolated position into A.
+    if (morphAnimRef.current) {
+      bakeCurrentMorph();
+    }
+
+    // Upload target layout B once (0 ms CPU buffer uploads per frame during morph).
+    cloud.notePosB.set(targetNotePos);
+    (cloud.noteGeometry.getAttribute('aPosB') as THREE.BufferAttribute).needsUpdate = true;
+
+    if (cloud.blockGeometry && cloud.blockParentPosB && cloud.blockSource.length > 0) {
+      for (let j = 0; j < cloud.blockSource.length; j += 1) {
+        const parent = binary.blockParentIdx[cloud.blockSource[j]];
+        const p3 = parent * 3;
+        const j3 = j * 3;
+        cloud.blockParentPosB[j3] = targetNotePos[p3];
+        cloud.blockParentPosB[j3 + 1] = targetNotePos[p3 + 1];
+        cloud.blockParentPosB[j3 + 2] = targetNotePos[p3 + 2];
+      }
+      (cloud.blockGeometry.getAttribute('aParentPosB') as THREE.BufferAttribute).needsUpdate = true;
+    }
+
+    const trail = trailRef.current;
+    if (trail) {
+      for (let k = 0; k < trail.indices.length; k += 1) {
+        const ni3 = trail.indices[k] * 3;
+        const k3 = k * 3;
+        trail.posB[k3] = targetNotePos[ni3];
+        trail.posB[k3 + 1] = targetNotePos[ni3 + 1];
+        trail.posB[k3 + 2] = targetNotePos[ni3 + 2];
+      }
+      (trail.geometry.getAttribute('aPosB') as THREE.BufferAttribute).needsUpdate = true;
+      trail.material.uniforms.uMorph.value = 0;
+    }
+
+    if (materialsRef.current.note) materialsRef.current.note.uniforms.uMorph.value = 0;
+    if (materialsRef.current.block) materialsRef.current.block.uniforms.uMorph.value = 0;
+    currentMorphValueRef.current = 0;
+    hoverRef.current = null;
+    setTooltip(null);
+    setIsMorphing(true);
+    morphAnimRef.current = {
+      start: performance.now(),
+      duration: MORPH_DURATION_MS,
+      targetNotePos,
+    };
+    invalidate();
+  }, [
+    binary,
+    layoutMode,
+    clusterGroupBy,
+    webglFailed,
+    getOrBuildLayout,
+    bakeCurrentMorph,
+    commitMorphTarget,
+    invalidate,
+  ]);
+
+  // ── Chronological 3D Folder Trail (THREE.Line morphing with the points) ───
+  useEffect(() => {
+    const group = contentGroupRef.current;
+    const cloud = cloudRef.current;
+    if (!group || !binary || !cloud || activeFolderIdx === null || webglFailed) {
+      return;
+    }
+
+    const indices = buildFolderTrailIndices(
+      binary.noteFolderIdx,
+      binary.noteTimestampSec,
+      activeFolderIdx,
+    );
+    if (indices.length < 2) return;
+
+    const vertexCount = indices.length;
+    const posA = new Float32Array(vertexCount * 3);
+    const posB = new Float32Array(vertexCount * 3);
+    const colors = new Float32Array(vertexCount * 3);
+    const timestamps = new Float32Array(vertexCount);
+
+    const stops = neuralPaletteColors(effectivePalette, isDark);
+    const folderT =
+      binary.folderCount > 1
+        ? (activeFolderIdx % binary.folderCount) / (binary.folderCount - 1)
+        : 0.4;
+    const baseCol = sampleNeuralPalette(stops, folderT, new THREE.Color());
+    const oldestCol = baseCol.clone().multiplyScalar(isDark ? 0.35 : 0.55);
+    const newestCol = baseCol.clone().lerp(new THREE.Color(1, 1, 1), isDark ? 0.65 : 0.15);
+    const temp = new THREE.Color();
+    const originSec = timeBounds.minSec;
+
+    for (let k = 0; k < vertexCount; k += 1) {
+      const ni = indices[k];
+      const ni3 = ni * 3;
+      const k3 = k * 3;
+      posA[k3] = cloud.notePosA[ni3];
+      posA[k3 + 1] = cloud.notePosA[ni3 + 1];
+      posA[k3 + 2] = cloud.notePosA[ni3 + 2];
+      posB[k3] = cloud.notePosB[ni3];
+      posB[k3 + 1] = cloud.notePosB[ni3 + 1];
+      posB[k3 + 2] = cloud.notePosB[ni3 + 2];
+
+      const t = vertexCount > 1 ? k / (vertexCount - 1) : 1;
+      temp.copy(oldestCol).lerp(newestCol, t);
+      colors[k3] = temp.r;
+      colors[k3 + 1] = temp.g;
+      colors[k3 + 2] = temp.b;
+
+      const ts = binary.noteTimestampSec[ni] ?? 0;
+      timestamps[k] = Number.isFinite(ts) && ts > 0 ? ts - originSec : -1;
+    }
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(posA, 3));
+    geometry.setAttribute('aPosB', new THREE.BufferAttribute(posB, 3));
+    geometry.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+    geometry.setAttribute('aTimestamp', new THREE.BufferAttribute(timestamps, 1));
+    geometry.computeBoundingSphere();
+
+    const material = createNeuralTrailMaterial(useBloom, isDark);
+    material.uniforms.uMorph.value = currentMorphValueRef.current;
+
+    const line = new THREE.Line(geometry, material);
+    line.frustumCulled = false;
+    line.renderOrder = 1;
+    group.add(line);
+
+    const trailObj: TrailObjects = { line, geometry, material, indices, posA, posB };
+    trailRef.current = trailObj;
+    syncFilterUniforms();
+    invalidate();
+
+    return () => {
+      group.remove(line);
+      geometry.dispose();
+      material.dispose();
+      if (trailRef.current === trailObj) trailRef.current = null;
+      invalidate();
+    };
+  }, [
+    binary,
+    activeFolderIdx,
+    effectivePalette,
+    isDark,
+    useBloom,
+    includeBlocks,
+    webglFailed,
+    timeBounds.minSec,
+    syncFilterUniforms,
+    invalidate,
+  ]);
+
+  // Sync timeline/month/folder uniforms when controls change.
+  useEffect(() => {
+    timelineProgressRef.current = timelineProgress;
+    syncFilterUniforms();
+    invalidate();
+  }, [timelineProgress, timelinePlaying, activeMonthKey, activeFolderIdx, binary, syncFilterUniforms, invalidate]);
 
   // Active-note highlight uniform (no geometry rebuild).
   useEffect(() => {
@@ -993,10 +1650,72 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
     onNeuralShowBlocksChange?.(next);
   };
 
+  const toggleGlow = () => {
+    const next = !effectiveGlow;
+    setGlowOverride(next);
+    onNeuralGlowChange?.(next);
+  };
+
+  const handlePaletteChange = (next: NeuralPalette) => {
+    setPaletteOverride(next);
+    onNeuralPaletteChange?.(next);
+  };
+
   const handleRecompute = () => {
     const dim = binary?.matryoshkaDim === 128 ? 128 : 256;
     void recompute(dim);
   };
+
+  const handleToggleTimelinePlay = () => {
+    if (timeBounds.spanSec <= 0) return;
+    if (timelinePlaying) {
+      timelinePlayingRef.current = false;
+      setTimelinePlaying(false);
+      syncFilterUniforms();
+      invalidate();
+      return;
+    }
+    const startProgress = timelineProgressRef.current >= 0.999 ? 0 : timelineProgressRef.current;
+    timelineProgressRef.current = startProgress;
+    lastReadoutCommitRef.current = performance.now();
+    if (reduceMotionRef.current) {
+      timelineProgressRef.current = 1;
+      setTimelineProgress(1);
+      setTimelinePlaying(false);
+      syncFilterUniforms();
+      invalidate();
+      return;
+    }
+    timelinePlayingRef.current = true;
+    setTimelineProgress(startProgress);
+    setTimelinePlaying(true);
+    syncFilterUniforms();
+    invalidate();
+  };
+
+  const handleScrubTimeline = (next: number) => {
+    const clamped = Math.max(0, Math.min(1, next));
+    timelinePlayingRef.current = false;
+    timelineProgressRef.current = clamped;
+    setTimelinePlaying(false);
+    setTimelineProgress(clamped);
+    syncFilterUniforms();
+    invalidate();
+  };
+
+  const handleSelectMonth = (bin: MonthlyActivityBin) => {
+    setActiveMonthKey((prev) => (prev === bin.key ? null : bin.key));
+  };
+
+  const timelineDateLabel = useMemo(() => {
+    if (activeMonthBin) return activeMonthBin.label;
+    if (timeBounds.validCount === 0) return '';
+    const sec =
+      timelineProgress >= 0.9999
+        ? timeBounds.maxSec
+        : timeBounds.minSec + timelineProgress * timeBounds.spanSec;
+    return formatShortMonthYear(sec);
+  }, [activeMonthBin, timeBounds, timelineProgress]);
 
   return (
     <div
@@ -1050,10 +1769,16 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
       <div
         ref={containerRef}
         data-neural-graph=""
-        data-neural-layout="galaxy"
+        data-neural-layout={layoutMode}
         data-neural-blocks={includeBlocks ? 'true' : 'false'}
-        data-neural-palette={palette}
-        data-neural-glow={neuralGlow ? 'true' : 'false'}
+        data-neural-palette={effectivePalette}
+        data-neural-glow={effectiveGlow ? 'true' : 'false'}
+        data-neural-trail={activeFolderIdx !== null ? String(activeFolderIdx) : ''}
+        data-neural-month={activeMonthKey ?? ''}
+        data-neural-morphing={isMorphing ? 'true' : 'false'}
+        data-neural-ready={binary && binary.noteCount > 0 ? 'true' : 'false'}
+        data-neural-notes={binary?.noteCount ?? 0}
+        data-neural-blocks-count={renderedBlockCount}
         data-neural-computing={computing ? 'true' : 'false'}
         data-graph-backdrop={backdrop?.scene ?? 'none'}
         className="graph-canvas neural-canvas flex-1 overflow-hidden relative"
@@ -1100,50 +1825,36 @@ export const GraphNeural3D: React.FC<GraphNeural3DProps> = ({
             WebGL is not available for the Neural View.
           </div>
         )}
-        <div
-          className="neural-dock absolute bottom-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1 rounded-2xl border border-slate-700/70 bg-slate-900/90 px-1.5 py-1 text-xs font-medium text-slate-300 shadow-xl backdrop-blur-sm"
-          data-neural-dock
-        >
-          <button
-            type="button"
-            className="rounded-lg px-2.5 py-1 text-slate-300 transition-colors hover:bg-slate-800 hover:text-slate-100"
-            title="Switch to the 3D link graph"
-            onClick={() => onSelectGraph3dStyle?.('regular')}
-          >
-            Links
-          </button>
-          <span
-            aria-current="true"
-            data-neural-dock-active="galaxy"
-            className="rounded-lg bg-brand-500/20 px-2.5 py-1 text-brand-300"
-          >
-            Galaxy
-          </span>
-          <button
-            type="button"
-            aria-pressed={includeBlocks}
-            data-neural-blocks-toggle
-            className={`rounded-lg px-2.5 py-1 transition-colors ${
-              includeBlocks
-                ? 'bg-brand-500/20 text-brand-300'
-                : 'text-slate-300 hover:bg-slate-800 hover:text-slate-100'
-            }`}
-            title="Show embedding block satellites"
-            onClick={toggleBlocks}
-          >
-            Blocks
-          </button>
-          <button
-            type="button"
-            disabled={computing}
-            data-neural-recompute
-            className="rounded-lg px-2.5 py-1 text-slate-300 transition-colors hover:bg-slate-800 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
-            title="Recompute the embedding projection"
-            onClick={handleRecompute}
-          >
-            Recompute
-          </button>
-        </div>
+        <NeuralTimelineDock
+          layout={layoutMode}
+          onLayoutChange={setLayoutMode}
+          clusterGroupBy={clusterGroupBy}
+          onClusterGroupByChange={setClusterGroupBy}
+          hasTopics={false}
+          includeBlocks={includeBlocks}
+          onToggleBlocks={toggleBlocks}
+          neuralGlow={effectiveGlow}
+          onToggleGlow={toggleGlow}
+          neuralPalette={effectivePalette}
+          onPaletteChange={handlePaletteChange}
+          computing={computing}
+          onRecompute={handleRecompute}
+          onSwitchToLinks={() => onSelectGraph3dStyle?.('regular')}
+          hasTimeline={timeBounds.spanSec > 0}
+          timelinePlaying={timelinePlaying}
+          onToggleTimelinePlay={handleToggleTimelinePlay}
+          timelineProgress={timelineProgress}
+          onScrubTimeline={handleScrubTimeline}
+          timelineSpeed={timelineSpeed}
+          onTimelineSpeedChange={setTimelineSpeed}
+          timelineDateLabel={timelineDateLabel}
+          monthlyBins={monthlyBins}
+          activeMonthKey={activeMonthKey}
+          onSelectMonth={handleSelectMonth}
+          folders={dockFolders}
+          activeFolderIdx={activeFolderIdx}
+          onSelectFolder={setActiveFolderIdx}
+        />
         {tooltip && (
           <div
             data-neural-tooltip

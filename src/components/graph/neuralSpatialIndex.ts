@@ -153,6 +153,7 @@ export function pickNeuralPoint(
   rayOrigin: NeuralVec3,
   rayDir: NeuralVec3,
   maxDistance = Infinity,
+  accept?: (index: number) => boolean,
 ): NeuralPickResult | null {
   if (!grid || grid.count === 0) return null;
   const [ox, oy, oz] = readVec(rayOrigin);
@@ -240,6 +241,7 @@ export function pickNeuralPoint(
   let bestPerpSq = Infinity;
 
   const testPoint = (index: number) => {
+    if (accept && !accept(index)) return;
     const ix = index * 3;
     const px = positions[ix];
     const py = positions[ix + 1];

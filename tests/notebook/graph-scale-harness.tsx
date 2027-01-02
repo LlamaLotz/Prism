@@ -17,6 +17,8 @@
 // ?graph=N      the loaded graph of a small vault has N notes
 // ?view=3d      regular 3D graph
 // ?view=neural  Neural View (Galaxy point cloud); ?blocks starts with blocks on
+// ?neuralNotes=N  number of notes in the Neural View fixture (default 12)
+// ?neuralBlocks=M number of block satellites in the Neural View fixture (default 6)
 // ?fallback     Neural View binary reports geometric fallback layout
 // ?star=N       in the graph of ?graph, note 0 is linked to N notes, each later note to one of those
 // ?active=N     note N of the large neighbourhood is open
@@ -44,14 +46,20 @@ let version = 5;
 let binaryRequests = 0;
 let staleLeft = query.has('stale') ? 1 : 0;
 let neuralVersion = 7;
-const neuralNoteCount = 12;
-const neuralBlockCount = 6;
+const neuralNoteCount = Math.max(1, Number(query.get('neuralNotes')) || 12);
+const neuralBlockCount = Math.max(0, Number(query.get('neuralBlocks') ?? 6));
 const neuralFolders = ['Projects', 'Research', 'Archive'];
-const neuralFolderMeta = [
-  { index: 0, path: 'Projects', name: 'Projects', count: 6 },
-  { index: 1, path: 'Research', name: 'Research', count: 4 },
-  { index: 2, path: 'Archive', name: 'Archive', count: 2 },
-];
+const neuralFolderMeta = neuralFolders.map((name, index) => ({
+  index,
+  path: name,
+  name,
+  count: Math.floor(neuralNoteCount / neuralFolders.length) + (index < neuralNoteCount % neuralFolders.length ? 1 : 0),
+}));
+const NEURAL_BASE_TS = Math.floor(Date.UTC(2025, 0, 1) / 1000);
+const neuralTimestampFor = (i: number) =>
+  neuralNoteCount <= 24
+    ? NEURAL_BASE_TS + i * 16 * 86_400 // spans ~6 months for 12 notes
+    : NEURAL_BASE_TS + ((i * 7) % 365) * 86_400; // spans 12 months at scale
 Object.assign(window, { fixtureCalls: calls, fixtureSelected: selected, fixtureSelectedDetail: selectedDetail });
 const folders = Array.from({ length: Number(query.get('folders')) || 0 }, (_, i) => `Folder ${String(i).padStart(5, '0')}`);
 // Below 10,000 notes the app hands the whole graph to the container.
@@ -178,16 +186,23 @@ function neuralBinary(includeBlocks: boolean): ArrayBuffer {
       noteXYZ[0] = 0;
       noteXYZ[1] = 0;
       noteXYZ[2] = 0;
-    } else {
+    } else if (n <= 24) {
       const ring = i - 1;
       const angle = ring * 2.399963229728653;
       const radius = 0.42 + (ring % 3) * 0.12;
       noteXYZ[i * 3] = Math.cos(angle) * radius;
       noteXYZ[i * 3 + 1] = ((ring % 5) - 2) * 0.18;
       noteXYZ[i * 3 + 2] = Math.sin(angle) * radius;
+    } else {
+      const angle = i * 2.399963229728653;
+      const y = 1 - ((i + 0.5) * 2) / n;
+      const r = Math.sqrt(Math.max(0, 1 - y * y)) * (0.35 + ((i * 13) % 65) / 100);
+      noteXYZ[i * 3] = Math.cos(angle) * r;
+      noteXYZ[i * 3 + 1] = y * 0.82;
+      noteXYZ[i * 3 + 2] = Math.sin(angle) * r;
     }
     noteFolderIdx[i] = i % f;
-    noteTimestampSec[i] = 1_700_000_000 + i * 86_400;
+    noteTimestampSec[i] = neuralTimestampFor(i);
     noteDegree[i] = (i % 5) + 1;
   }
   for (let i = 0; i < f; i += 1) noteFolderHash[i] = 0x9e3779b9 * (i + 1);
@@ -234,7 +249,7 @@ function neuralHoverMeta(kind: 'note' | 'block', indices: number[]) {
         notePath: `Note ${parent}.md`,
         title: `Note ${parent}`,
         folder: neuralFolders[parent % neuralFolders.length],
-        updatedAtSec: 1_700_000_000 + parent * 86_400,
+        updatedAtSec: neuralTimestampFor(parent),
         blockHeading: `Block heading ${index}`,
         blockAnchor: `^block-${index}`,
         blockLine: 10 + index,
@@ -247,7 +262,7 @@ function neuralHoverMeta(kind: 'note' | 'block', indices: number[]) {
     notePath: `Note ${index}.md`,
     title: `Note ${index}`,
     folder: neuralFolders[index % neuralFolders.length],
-    updatedAtSec: 1_700_000_000 + index * 86_400,
+    updatedAtSec: neuralTimestampFor(index),
     blockHeading: null,
     blockAnchor: null,
     blockLine: null,
@@ -396,6 +411,10 @@ function Fixture() {
     initialView === '3d' ? 'regular' : initialView === 'neural' ? 'neural' : 'brain',
   );
   const [neuralShowBlocks, setNeuralShowBlocks] = useState(query.has('blocks'));
+  const [neuralGlow, setNeuralGlow] = useState(query.has('glow'));
+  const [neuralPalette, setNeuralPalette] = useState<
+    'prism-cyan' | 'synapse-violet' | 'emerald' | 'solar-amber' | 'monochrome'
+  >('prism-cyan');
   return (
     <div style={{ height: '100%', display: 'flex' }}>
       <Menu />
@@ -417,13 +436,16 @@ function Fixture() {
         onSelectGraph3dStyle={setGraph3dStyle}
         neuralShowBlocks={neuralShowBlocks}
         onNeuralShowBlocksChange={setNeuralShowBlocks}
+        neuralGlow={neuralGlow}
+        onNeuralGlowChange={setNeuralGlow}
+        neuralPalette={neuralPalette}
+        onNeuralPaletteChange={setNeuralPalette}
         persistNodePositions={query.has('old-layout')}
         autoRotateOnLoad={false}
         autoRotateSpeed={0.67}
         labelQuality="high"
         nodeColor="#38BDF8"
-        themeStyle="industrial"
-        themeMode="dark"
+        themeStyle={query.get('style') === 'gloss' ? 'gloss' : 'industrial'}
       />
     </div>
   );

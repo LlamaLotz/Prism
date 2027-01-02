@@ -472,6 +472,33 @@ export default function App() {
       console.error('Failed to persist Neural View blocks toggle:', error);
     });
   }, []);
+  const handleNeuralGlowChange = useCallback((value: boolean) => {
+    if ((settingsRef.current.appearance.neuralGlow ?? false) === value) return;
+    const nextSettings: AppSettings = {
+      ...settingsRef.current,
+      appearance: { ...settingsRef.current.appearance, neuralGlow: value },
+    };
+    settingsRef.current = nextSettings;
+    setSettings(nextSettings);
+    tauriAPI.saveRuntimeConfig(nextSettings).catch((error) => {
+      console.error('Failed to persist Neural View glow toggle:', error);
+    });
+  }, []);
+  const handleNeuralPaletteChange = useCallback(
+    (value: AppSettings['appearance']['neuralPalette']) => {
+      if ((settingsRef.current.appearance.neuralPalette ?? 'prism-cyan') === value) return;
+      const nextSettings: AppSettings = {
+        ...settingsRef.current,
+        appearance: { ...settingsRef.current.appearance, neuralPalette: value },
+      };
+      settingsRef.current = nextSettings;
+      setSettings(nextSettings);
+      tauriAPI.saveRuntimeConfig(nextSettings).catch((error) => {
+        console.error('Failed to persist Neural View palette:', error);
+      });
+    },
+    [],
+  );
   const [notes, setNotes] = useState<NoteFile[]>([]);
   const notesRef = useRef<NoteFile[]>([]);
   notesRef.current = notes;
@@ -6860,6 +6887,8 @@ export default function App() {
               neuralGlow={settings.appearance.neuralGlow ?? false}
               neuralPalette={settings.appearance.neuralPalette ?? 'prism-cyan'}
               onNeuralShowBlocksChange={handleNeuralShowBlocksChange}
+              onNeuralGlowChange={handleNeuralGlowChange}
+              onNeuralPaletteChange={handleNeuralPaletteChange}
               onRequestBrain3D={handleRequestBrain3D}
               graphBioluminescence={settings.appearance.graphBioluminescence ?? true}
             />
