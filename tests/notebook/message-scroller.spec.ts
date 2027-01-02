@@ -127,9 +127,14 @@ for (const theme of ['industrial', 'gloss'] as const)
       expect(anchors.filter((item) => item.role === 'assistant').every((item) => item.anchor === 'false')).toBe(true);
 
       await disableAgent(page);
+      // Let the composer ResizeObserver pass settle before scrolling.
+      await viewport.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
 
       // Scroll up away from the live edge.
-      await viewport.evaluate((el) => { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 620); });
+      await viewport.evaluate((el) => {
+        el.dispatchEvent(new WheelEvent('wheel', { deltaY: -620, bubbles: true }));
+        el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 620);
+      });
       await expect(jump).toHaveAttribute('data-active', 'true');
       await expect(jump).toHaveAttribute('aria-label', 'Jump to latest messages');
       const before = await viewport.evaluate((el) => el.scrollTop);

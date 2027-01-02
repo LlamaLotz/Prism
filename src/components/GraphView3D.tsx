@@ -248,6 +248,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     sprite.material?.dispose?.();
   });
   const labelSizesRef = useRef<Map<string, { label: string; w: number }>>(new Map());
+  const labelFontReadyRef = useRef<boolean>(typeof document === 'undefined' || !document.fonts?.load);
   const measureCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   // Every label at one scale (`base`), and a few at full quality (`sharp`).
   const baseLabelsRef = useRef<{ suffix: string; titles: string[] }>({ suffix: '', titles: [] });
@@ -792,7 +793,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   // ones that fit the budget exist, made a few per frame.
   const fontPx = 116;
   const padX = 52; const maxTextW = 1176; const pillH = 264; const radius = 60;
-  const labelFont = `600 ${fontPx}px Inter, 'Segoe UI', system-ui, -apple-system, sans-serif`;
+  const labelFont = `600 ${fontPx}px 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif`;
 
   /** The text as drawn (cut to fit) and the label's width. */
   const measureLabel = (text: string) => {
@@ -929,6 +930,9 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const pumpLabelsRef = useRef<() => void>(() => {});
   pumpLabelsRef.current = () => {
     labelRafRef.current = null;
+    // Measuring before the bundled face is ready would cache fallback widths
+    // and produce labels in whatever font the OS happens to supply.
+    if (!labelFontReadyRef.current) return;
     if (labelsDirtyRef.current || sharpDirtyRef.current) {
       sharpDirtyRef.current = false;
       planLabels();
@@ -959,6 +963,36 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const refreshLabels = useCallback(() => {
     labelsDirtyRef.current = true;
     scheduleLabels();
+  }, [scheduleLabels]);
+
+  // Offscreen label canvases use the bundled Inter. Canvas measureText() does
+  // not trigger a lazy @font-face download, so wait for the face (or a short
+  // fallback timeout) before measuring or caching any label width.
+  useEffect(() => {
+    if (labelFontReadyRef.current) return;
+    let cancelled = false;
+    let settled = false;
+    let timer = 0;
+    const finish = () => {
+      if (cancelled || settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      labelFontReadyRef.current = true;
+      labelSizesRef.current.clear();
+      labelsDirtyRef.current = true;
+      scheduleLabels();
+    };
+    const timeout = new Promise<void>((resolve) => {
+      timer = window.setTimeout(resolve, 500);
+    });
+    Promise.race([
+      document.fonts.load(`600 ${fontPx}px 'Inter'`, 'Idea 0').catch(() => undefined),
+      timeout,
+    ]).then(finish);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [scheduleLabels]);
 
   // The sphere and sprite geometries are shared, so only materials go.
