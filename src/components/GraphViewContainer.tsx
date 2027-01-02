@@ -100,6 +100,10 @@ interface GraphViewContainerProps {
   neuralPalette?: NeuralPalette;
   /** Persist the Neural View Blocks dock toggle. */
   onNeuralShowBlocksChange?: (value: boolean) => void;
+  /** Persist the Neural View Glow dock toggle. */
+  onNeuralGlowChange?: (value: boolean) => void;
+  /** Persist the Neural View Palette dock selector. */
+  onNeuralPaletteChange?: (value: NeuralPalette) => void;
   /** Persist graph3dStyle='brain' when the high-scale banner switches styles. */
   onRequestBrain3D?: () => void;
   /** Subtle bloom and luminous glow toggle shared by Regular 3D and Brain. */
@@ -235,6 +239,8 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   neuralGlow = false,
   neuralPalette = 'prism-cyan',
   onNeuralShowBlocksChange,
+  onNeuralGlowChange,
+  onNeuralPaletteChange,
   onRequestBrain3D,
   graphBioluminescence = true,
 }) => {
@@ -871,6 +877,8 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           neuralGlow={neuralGlow}
           neuralPalette={neuralPalette}
           onNeuralShowBlocksChange={onNeuralShowBlocksChange}
+          onNeuralGlowChange={onNeuralGlowChange}
+          onNeuralPaletteChange={onNeuralPaletteChange}
           onSelectGraph3dStyle={onSelectGraph3dStyle ? selectGraph3dStyle : undefined}
           backdrop={backdrop}
           focusOverlay={overlay}
