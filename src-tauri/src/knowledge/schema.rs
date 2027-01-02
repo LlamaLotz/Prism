@@ -19,7 +19,8 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         // databases once so older v5 files gain the stat/tree columns.
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         ensure_knowledge_columns(&tx)?;
-        tx.execute_batch(SCALE_SCHEMA).map_err(|e| e.to_string())?;
+        tx.execute_batch(SCALE_SCHEMA)
+            .map_err(crate::db::format_ddl_error)?;
         tx.commit().map_err(|e| e.to_string())?;
         return Ok(());
     }
@@ -31,20 +32,27 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     }
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     if version == 0 {
-        tx.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        tx.execute_batch(SCHEMA)
+            .map_err(crate::db::format_ddl_error)?;
     }
     if version < 2 {
-        tx.execute_batch(JOURNAL).map_err(|e| e.to_string())?;
+        tx.execute_batch(JOURNAL)
+            .map_err(crate::db::format_ddl_error)?;
     }
-    if version < 3 { tx.execute_batch(DOCUMENTS).map_err(|e| e.to_string())?; }
+    if version < 3 {
+        tx.execute_batch(DOCUMENTS)
+            .map_err(crate::db::format_ddl_error)?;
+    }
     if version < 5 {
-        tx.execute_batch(META_FTS).map_err(|e| e.to_string())?;
+        tx.execute_batch(META_FTS)
+            .map_err(crate::db::format_ddl_error)?;
         super::backfill_meta_fts(&tx)?;
     }
     ensure_knowledge_columns(&tx)?;
-    tx.execute_batch(SCALE_SCHEMA).map_err(|e| e.to_string())?;
+    tx.execute_batch(SCALE_SCHEMA)
+        .map_err(crate::db::format_ddl_error)?;
     tx.execute_batch("PRAGMA user_version = 5")
-        .map_err(|e| e.to_string())?;
+        .map_err(crate::db::format_ddl_error)?;
     tx.commit().map_err(|e| e.to_string())
 }
 
