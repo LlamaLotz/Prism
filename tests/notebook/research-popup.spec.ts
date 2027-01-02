@@ -51,6 +51,32 @@ async function openSaved(page: Page, extra: Record<string, unknown> = {}) {
   await press(page);
   await popup(page).getByRole('button', { name: /^How are coral reefs restored/ }).click();
   await expect(popup(page).getByRole('heading', { name: 'How are coral reefs restored?' })).toBeVisible();
+  // Wait for the vertically centered dialog panel's height transition to settle
+  // so immediate clicks do not land between moving mousedown and mouseup coordinates.
+  await popup(page).locator('.research-dialog__panel').evaluate(async (el) => {
+    const running = () => el.getAnimations({ subtree: false }).filter((a) => a.playState === 'running');
+    const initial = running();
+    if (initial.length > 0) {
+      await Promise.allSettled(initial.map((a) => a.finished));
+    }
+    const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    let prev = el.getBoundingClientRect().height;
+    let stableFrames = 0;
+    const deadline = performance.now() + 2000;
+    while (stableFrames < 2 && performance.now() < deadline) {
+      await nextFrame();
+      const active = running();
+      if (active.length > 0) {
+        stableFrames = 0;
+        await Promise.allSettled(active.map((a) => a.finished));
+        prev = el.getBoundingClientRect().height;
+        continue;
+      }
+      const next = el.getBoundingClientRect().height;
+      stableFrames = next === prev ? stableFrames + 1 : 0;
+      prev = next;
+    }
+  });
 }
 
 // --- Where each button goes --------------------------------------------------
@@ -238,7 +264,8 @@ test('the answer is saved as a note once', async ({ page }) => {
   const save = panel.getByRole('button', { name: 'Save as note', exact: true });
   await expect(save).toHaveClass(/research-primary/);
   await save.click();
-  await expect(panel.getByText('Saved to Researched Sources/Report.md.')).toBeVisible();
+  await expect.poll(async () => (await calls(page, 'research_save_report')).length).toBe(1);
+  await expect(panel.getByRole('status').filter({ hasText: 'Saved to Researched Sources/Report.md.' })).toBeVisible();
   await expect(save).toBeDisabled();
   await page.keyboard.press('Escape');
   await press(page);
