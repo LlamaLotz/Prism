@@ -2550,23 +2550,83 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       }
                     />
                   </Field>
-                  <Field label="3D Graph Style" hint="Regular force graph or Brain.">
+                  <Field label="3D Graph Style" hint="Regular force graph, living brain, or Neural View point cloud.">
                     <Segmented
                       themeStyle={draft.appearance.themeStyle}
                       ariaLabel="3D Graph Style"
                       options={[
                         { value: 'regular', label: 'Regular' },
                         { value: 'brain', label: 'Brain' },
+                        { value: 'neural', label: 'Neural' },
                       ]}
-                      value={draft.appearance.graph3dStyle === 'brain' ? 'brain' : 'regular'}
+                      value={
+                        draft.appearance.graph3dStyle === 'brain'
+                          ? 'brain'
+                          : draft.appearance.graph3dStyle === 'neural'
+                            ? 'neural'
+                            : 'regular'
+                      }
                       onChange={(v) =>
                         patchNested('appearance', {
                           ...draft.appearance,
-                          graph3dStyle: v === 'brain' ? 'brain' : 'regular',
+                          graph3dStyle: v === 'brain' ? 'brain' : v === 'neural' ? 'neural' : 'regular',
                         })
                       }
                     />
                   </Field>
+                  {draft.appearance.graph3dStyle === 'neural' && (
+                    <>
+                      <Field label="Neural Palette" hint="Folder color palette for the point cloud.">
+                        <Segmented
+                          themeStyle={draft.appearance.themeStyle}
+                          ariaLabel="Neural Palette"
+                          options={[
+                            { value: 'prism-cyan', label: 'Prism' },
+                            { value: 'synapse-violet', label: 'Synapse' },
+                            { value: 'emerald', label: 'Emerald' },
+                            { value: 'solar-amber', label: 'Solar' },
+                            { value: 'monochrome', label: 'Mono' },
+                          ]}
+                          value={draft.appearance.neuralPalette ?? 'prism-cyan'}
+                          onChange={(v) =>
+                            patchNested('appearance', {
+                              ...draft.appearance,
+                              neuralPalette: v as AppSettings['appearance']['neuralPalette'],
+                            })
+                          }
+                        />
+                      </Field>
+                      <Field label="Neural glow" hint="Adds a soft luminous halo around points.">
+                        <Toggle
+                          themeStyle={draft.appearance.themeStyle}
+                          ariaLabel="Neural glow"
+                          checked={draft.appearance.neuralGlow ?? false}
+                          onChange={(v) =>
+                            patchNested('appearance', {
+                              ...draft.appearance,
+                              neuralGlow: v,
+                            })
+                          }
+                        />
+                      </Field>
+                      <Field
+                        label="Neural block satellites"
+                        hint="Show embedding blocks orbiting their parent notes."
+                      >
+                        <Toggle
+                          themeStyle={draft.appearance.themeStyle}
+                          ariaLabel="Neural block satellites"
+                          checked={draft.appearance.neuralShowBlocks ?? false}
+                          onChange={(v) =>
+                            patchNested('appearance', {
+                              ...draft.appearance,
+                              neuralShowBlocks: v,
+                            })
+                          }
+                        />
+                      </Field>
+                    </>
+                  )}
                   {draft.appearance.graph3dStyle === 'brain' && (
                     <Field label="Brain Display" hint="Living particles or note nodes.">
                       <Segmented

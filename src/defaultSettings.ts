@@ -64,6 +64,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
     graph3dStyle: 'regular',
     brainDisplay: 'living',
     brainNodeSize: 1,
+    neuralShowBlocks: false,
+    neuralGlow: false,
+    neuralPalette: 'prism-cyan',
     graphBioluminescence: true,
   },
   models: {

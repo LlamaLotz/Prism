@@ -448,6 +448,30 @@ export default function App() {
       console.error('Failed to persist Brain 3D style:', error);
     });
   }, []);
+  const handleSelectGraph3dStyle = useCallback((style: 'regular' | 'neural') => {
+    if (settingsRef.current.appearance.graph3dStyle === style) return;
+    const nextSettings: AppSettings = {
+      ...settingsRef.current,
+      appearance: { ...settingsRef.current.appearance, graph3dStyle: style },
+    };
+    settingsRef.current = nextSettings;
+    setSettings(nextSettings);
+    tauriAPI.saveRuntimeConfig(nextSettings).catch((error) => {
+      console.error('Failed to persist 3D graph style:', error);
+    });
+  }, []);
+  const handleNeuralShowBlocksChange = useCallback((value: boolean) => {
+    if ((settingsRef.current.appearance.neuralShowBlocks ?? false) === value) return;
+    const nextSettings: AppSettings = {
+      ...settingsRef.current,
+      appearance: { ...settingsRef.current.appearance, neuralShowBlocks: value },
+    };
+    settingsRef.current = nextSettings;
+    setSettings(nextSettings);
+    tauriAPI.saveRuntimeConfig(nextSettings).catch((error) => {
+      console.error('Failed to persist Neural View blocks toggle:', error);
+    });
+  }, []);
   const [notes, setNotes] = useState<NoteFile[]>([]);
   const notesRef = useRef<NoteFile[]>([]);
   notesRef.current = notes;
@@ -2165,13 +2189,17 @@ export default function App() {
           cleanAppearance.liquidGlassOpacity ?? DEFAULT_SETTINGS.appearance.liquidGlassOpacity,
         ),
       );
-      // Normalize retired 3D-graph style labels: 'neural' folds into 'brain',
-      // 'classic' into 'regular'; the retired 'static' brain display maps to
-      // the explicit 'nodes' display.
+      // Normalize retired 3D-graph style labels: 'classic' folds into 'regular'
+      // while explicit 'brain' and 'neural' styles are preserved. The retired
+      // 'static' brain display maps to the explicit 'nodes' display.
       const rawGraph3dStyle = cleanAppearance.graph3dStyle as string | undefined;
       const rawBrainDisplay = cleanAppearance.brainDisplay as string | undefined;
       const graph3dStyle: AppSettings['appearance']['graph3dStyle'] =
-        rawGraph3dStyle === 'brain' || rawGraph3dStyle === 'neural' ? 'brain' : 'regular';
+        rawGraph3dStyle === 'brain'
+          ? 'brain'
+          : rawGraph3dStyle === 'neural'
+            ? 'neural'
+            : 'regular';
       const brainDisplay: AppSettings['appearance']['brainDisplay'] =
         rawBrainDisplay === 'nodes' || rawBrainDisplay === 'static' ? 'nodes' : 'living';
       const hadGraphStyleMigration =
@@ -6827,6 +6855,11 @@ export default function App() {
               graph3dStyle={settings.appearance.graph3dStyle}
               brainDisplay={settings.appearance.brainDisplay}
               brainNodeSize={settings.appearance.brainNodeSize ?? 1}
+              onSelectGraph3dStyle={handleSelectGraph3dStyle}
+              neuralShowBlocks={settings.appearance.neuralShowBlocks ?? false}
+              neuralGlow={settings.appearance.neuralGlow ?? false}
+              neuralPalette={settings.appearance.neuralPalette ?? 'prism-cyan'}
+              onNeuralShowBlocksChange={handleNeuralShowBlocksChange}
               onRequestBrain3D={handleRequestBrain3D}
               graphBioluminescence={settings.appearance.graphBioluminescence ?? true}
             />

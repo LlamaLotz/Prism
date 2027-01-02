@@ -3,6 +3,12 @@ import { serialQueue } from '../services/serialQueue';
 import { fitsHistory, reportCheckpointFailure } from '../services/noteHistory';
 import { invoke } from '@tauri-apps/api/core';
 import type { TrashItem } from '../services/trash';
+import type {
+  NeuralFoldersPayload,
+  NeuralHoverMetaPayload,
+  NeuralPalette,
+  NeuralProjectionStatus,
+} from '../services/neuralBinary';
 
 // Contract mirrors for the offline structure commands. The service owns the
 // implementation and request/response docs; these re-exports keep the shared
@@ -329,6 +335,18 @@ export interface GetGraphBinaryRequest {
 }
 
 export type { ParsedGraphBinary } from '../services/graphBinary';
+export type {
+  NeuralFolderEntry,
+  NeuralFoldersPayload,
+  NeuralHoverMetaItem,
+  NeuralHoverMetaPayload,
+  NeuralLayoutKind,
+  NeuralPalette,
+  NeuralProjectionProgressEvent,
+  NeuralProjectionState,
+  NeuralProjectionStatus,
+  ParsedNeuralBinary,
+} from '../services/neuralBinary';
 
 export interface GetGraphNodesRequest {
   graphVersion: number;
@@ -1200,12 +1218,18 @@ export interface AppSettings {
     backgroundEnvironment: 'none' | 'solar-system' | 'stars' | 'clouds' | 'prism';
     /** Backdrop behind the graphs; 'match' follows the app backdrop. */
     graphBackdrop: 'none' | 'match' | 'prism' | 'solar-system' | 'stars' | 'clouds';
-    /** 3D knowledge-graph visual style: regular force constellation or living brain. */
-    graph3dStyle: 'regular' | 'brain';
+    /** 3D knowledge-graph visual style: regular force constellation, living brain, or Neural View point cloud. */
+    graph3dStyle: 'regular' | 'brain' | 'neural';
     /** 3D Brain display mode: living particle brain or explicit note nodes. */
     brainDisplay: 'living' | 'nodes';
     /** Brain note node size multiplier (0.35..2.5, default 1). Scales nodes, links, pulses. */
     brainNodeSize?: number;
+    /** Neural View: request block satellite geometry (includeBlocks, default false). */
+    neuralShowBlocks?: boolean;
+    /** Neural View: enable glow rendering (default false). */
+    neuralGlow?: boolean;
+    /** Neural View: folder color palette (default 'prism-cyan'). */
+    neuralPalette?: NeuralPalette;
     /** Subtle bloom and luminous glow in Regular 3D and Brain graphs (default true). */
     graphBioluminescence?: boolean;
   };
@@ -1381,6 +1405,41 @@ export const tauriAPI = {
       ids: request.ids,
       includeFolders: request.includeFolders ?? null,
       includeTopics: request.includeTopics ?? null,
+    });
+  },
+  getNeuralProjectionBinary: async (includeBlocks = false): Promise<ArrayBuffer> => {
+    return await invoke<ArrayBuffer>('get_neural_projection_binary', {
+      includeBlocks: Boolean(includeBlocks),
+    });
+  },
+  getNeuralFolders: async (
+    projectionVersion: number,
+    activeNotePath: string | null = null,
+  ): Promise<NeuralFoldersPayload> => {
+    return await invoke<NeuralFoldersPayload>('get_neural_folders', {
+      projectionVersion,
+      activeNotePath,
+    });
+  },
+  getNeuralHoverMeta: async (
+    projectionVersion: number,
+    kind: 'note' | 'block',
+    indices: number[],
+  ): Promise<NeuralHoverMetaPayload> => {
+    return await invoke<NeuralHoverMetaPayload>('get_neural_hover_meta', {
+      projectionVersion,
+      kind,
+      indices,
+    });
+  },
+  getNeuralProjectionStatus: async (): Promise<NeuralProjectionStatus> => {
+    return await invoke<NeuralProjectionStatus>('get_neural_projection_status');
+  },
+  recomputeNeuralProjection: async (
+    matryoshkaDim: 128 | 256 = 256,
+  ): Promise<NeuralProjectionStatus> => {
+    return await invoke<NeuralProjectionStatus>('recompute_neural_projection', {
+      matryoshkaDim,
     });
   },
   getEmbeddingProgress: async (): Promise<EmbeddingProgress> => {

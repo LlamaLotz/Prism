@@ -24,8 +24,14 @@ export const GraphBrain3D = lazyView(
   { title, fallback },
 );
 
+export const GraphNeural3D = lazyView(
+  async () => (await import('./GraphNeural3D')).GraphNeural3D,
+  { title, fallback },
+);
+
 export function preload3D(): void {
   // A failure is reported by the view itself when it is opened.
   void GraphView3D.preload().catch(() => {});
   void GraphBrain3D.preload().catch(() => {});
+  void GraphNeural3D.preload().catch(() => {});
 }
