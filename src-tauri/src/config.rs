@@ -86,6 +86,15 @@ pub struct AppearanceConfig {
     /// 3D knowledge-graph visual style: regular, neural, or classic.
     #[serde(default = "default_graph_3d_style")]
     pub graph_3d_style: String,
+    /// When true, the Neural View requests block satellite geometry.
+    #[serde(default)]
+    pub neural_show_blocks: bool,
+    /// When true, enables Neural View glow rendering.
+    #[serde(default)]
+    pub neural_glow: bool,
+    /// Neural View color palette.
+    #[serde(default = "default_neural_palette")]
+    pub neural_palette: String,
     /// 3D brain display mode: living or static.
     #[serde(default = "default_brain_display")]
     pub brain_display: String,
@@ -142,6 +151,18 @@ where
 pub fn default_graph_3d_style() -> String {
     "regular".to_string()
 }
+
+pub fn default_neural_palette() -> String {
+    "prism-cyan".to_string()
+}
+
+const NEURAL_PALETTES: [&str; 5] = [
+    "prism-cyan",
+    "synapse-violet",
+    "emerald",
+    "solar-amber",
+    "monochrome",
+];
 
 pub fn default_brain_display() -> String {
     "living".to_string()
@@ -353,6 +374,9 @@ impl Default for AppearanceConfig {
             background_environment: "none".to_string(),
             graph_backdrop: default_graph_backdrop(),
             graph_3d_style: default_graph_3d_style(),
+            neural_show_blocks: false,
+            neural_glow: false,
+            neural_palette: default_neural_palette(),
             brain_display: default_brain_display(),
             dark_variant: default_dark_variant(),
             ui_font: default_ui_font(),
@@ -375,6 +399,9 @@ impl AppearanceConfig {
             && !BACKDROP_SCENES.contains(&self.graph_backdrop.as_str())
         {
             self.graph_backdrop = default_graph_backdrop();
+        }
+        if !NEURAL_PALETTES.contains(&self.neural_palette.as_str()) {
+            self.neural_palette = default_neural_palette();
         }
     }
 }
@@ -895,6 +922,31 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&configured).unwrap()).unwrap();
         assert_eq!(round_tripped.graph_3d_style, "neural");
         assert_eq!(round_tripped.brain_display, "static");
+        assert!(!defaults.neural_show_blocks);
+        assert!(!defaults.neural_glow);
+        assert_eq!(defaults.neural_palette, "prism-cyan");
+        assert!(!legacy.appearance.neural_show_blocks);
+        assert!(!legacy.appearance.neural_glow);
+        assert_eq!(legacy.appearance.neural_palette, "prism-cyan");
+
+        let mut neural_cfg: AppearanceConfig = serde_json::from_value(serde_json::json!({
+            "graph3dStyle": "neural",
+            "neuralShowBlocks": true,
+            "neuralGlow": true,
+            "neuralPalette": "synapse-violet"
+        }))
+        .unwrap();
+        neural_cfg.normalize();
+        let neural_rt: AppearanceConfig =
+            serde_json::from_str(&serde_json::to_string(&neural_cfg).unwrap()).unwrap();
+        assert_eq!(neural_rt.graph_3d_style, "neural");
+        assert!(neural_rt.neural_show_blocks);
+        assert!(neural_rt.neural_glow);
+        assert_eq!(neural_rt.neural_palette, "synapse-violet");
+
+        neural_cfg.neural_palette = "invalid-palette".to_string();
+        neural_cfg.normalize();
+        assert_eq!(neural_cfg.neural_palette, "prism-cyan");
     }
 
     #[test]
