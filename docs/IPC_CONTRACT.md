@@ -35,7 +35,7 @@ Optional `study` section controlling concurrent background execution of Notebook
 
 ### appearance
 
-Optional nested `appearance` section containing persisted UI appearance settings, including 3D graph options `graph3dStyle` (`"regular" | "brain"`, default `"regular"`), `brainDisplay` (`"living" | "nodes"`, default `"living"`), and `graphBioluminescence` (boolean, default `true`). New fields in `appearance` are additive and optional.
+Optional nested `appearance` section containing persisted UI appearance settings, including 3D graph options `graph3dStyle` (`"regular" | "brain" | "neural"`, default `"regular"`), `brainDisplay` (`"living" | "nodes"`, default `"living"`), and `graphBioluminescence` (boolean, default `true`). New fields in `appearance` are additive and optional.
 
 ```json
 {
@@ -43,14 +43,21 @@ Optional nested `appearance` section containing persisted UI appearance settings
     "graph3dStyle": "brain",
     "brainDisplay": "living",
     "graphBioluminescence": true,
-    "brainNodeSize": 1.0
+    "brainNodeSize": 1.0,
+    "neuralShowBlocks": false,
+    "neuralGlow": false,
+    "neuralPalette": "prism-cyan"
   }
 }
 ```
 
 - `appearance.brainNodeSize`: optional `number`, default `1.0`, server-clamped to `0.35..=2.50` (values below `0.35` are raised to `0.35`; values above `2.50` are lowered to `2.50`; omitted, `null`, or non-finite values fall back to `1.0`). Controls 3D Brain Graph note node size for both `brainDisplay: "living"` neurons and `brainDisplay: "nodes"` spheres, and proportionally scales synaptic link ribbon line thickness, travelling pulse packet size, and hover hit radius.
-- TypeScript: `brainNodeSize?: number` on `AppSettings['appearance']` (Rust `AppearanceConfig.brain_node_size` serialized as `brainNodeSize`).
-- Backward-compatible: persisted settings omitting `brainNodeSize` remain valid and use the default `1.0`.
+- `appearance.graph3dStyle` (Rust `AppearanceConfig.graph_3d_style`): `"regular" | "brain" | "neural"`, default `"regular"`. `"regular"` keeps the existing 3D force-directed Link Graph as the default 3D view; `"neural"` selects the Neural View. See [Neural View (EmbeddingGemma 3D Point Cloud)](#neural-view-embeddinggemma-3d-point-cloud).
+- `appearance.neuralShowBlocks` (Rust `AppearanceConfig.neural_show_blocks`): optional `boolean`, default `false`. When `true`, the Neural View requests block satellite geometry (`includeBlocks: true` in `get_neural_projection_binary`).
+- `appearance.neuralGlow` (Rust `AppearanceConfig.neural_glow`): optional `boolean`, default `false`. Industrial and Liquid Glass styles remain the default look; `true` enables Neural View glow rendering.
+- `appearance.neuralPalette` (Rust `AppearanceConfig.neural_palette`): `"prism-cyan" | "synapse-violet" | "emerald" | "solar-amber" | "monochrome"`, default `"prism-cyan"`.
+- TypeScript: `brainNodeSize?: number`, `graph3dStyle?: 'regular' | 'brain' | 'neural'`, `neuralShowBlocks?: boolean`, `neuralGlow?: boolean`, and `neuralPalette?: 'prism-cyan' | 'synapse-violet' | 'emerald' | 'solar-amber' | 'monochrome'` on `AppSettings['appearance']` (Rust `AppearanceConfig` fields `brain_node_size`, `graph_3d_style`, `neural_show_blocks`, `neural_glow`, and `neural_palette` serialized as `brainNodeSize`, `graph3dStyle`, `neuralShowBlocks`, `neuralGlow`, and `neuralPalette`).
+- Backward-compatible: persisted settings omitting `brainNodeSize` or the Neural View fields remain valid and use the defaults above.
 
 ### models.routes
 
@@ -3248,3 +3255,345 @@ interface IndexMaintenanceProgress {
 
 - The model is loaded at the first text to embed, not when a vault opens. `backfill_embeddings` with nothing pending, `find_semantic_related_notes` and `find_block_related_notes` on embedded notes do not load it.
 - `linking.embeddingThreads` is the ONNX thread count, held to 1..=min(8, physical cores). Saving a different value drops the loaded model; the next use loads it with the new count.
+
+## Neural View (EmbeddingGemma 3D Point Cloud)
+
+The Neural View renders vault notes as a 3D point cloud projected exclusively from current EmbeddingGemma note vectors (`embeddinggemma-300m:v3-chunk-avg`, `length(e.vector) = 3072`). Prism's existing 3D force-directed Link Graph (`graph3dStyle = "regular"`) remains the default 3D view; the Neural View is opt-in through the additive `appearance` settings documented in [appearance](#appearance): `graph3dStyle` (`"regular" | "brain" | "neural"`, default `"regular"`), `neuralShowBlocks` (boolean, default `false`), `neuralGlow` (boolean, default `false`), and `neuralPalette` (`"prism-cyan" | "synapse-violet" | "emerald" | "solar-amber" | "monochrome"`, default `"prism-cyan"`).
+
+Legacy BGE fallback vectors and stale model signatures are strictly excluded from the Neural View. The commands below never load the EmbeddingGemma ONNX session or the BGE fallback; they serve cached coordinates from SQLite immediately and run any projection recompute in a deduplicated background job.
+
+### get_neural_projection_binary
+
+- Status: planned
+- Rust: `async fn get_neural_projection_binary(app: AppHandle, include_blocks: Option<bool>) -> Result<tauri::ipc::Response, String>`
+- Request (flat Tauri arguments: `invoke('get_neural_projection_binary', { includeBlocks })`):
+
+```json
+{
+  "includeBlocks": false
+}
+```
+
+- Defaults: `includeBlocks` is `false` when omitted or `null`.
+- Behavior:
+  - Exclusively reads vectors generated by EmbeddingGemma (`embeddinggemma-300m:v3-chunk-avg`, `length(e.vector) = 3072`). Legacy BGE fallback vectors and stale model signatures are strictly excluded.
+  - Never loads the EmbeddingGemma ONNX session or the BGE fallback.
+  - Serves cached 3D coordinates from SQLite immediately, off the main thread via `read_db`.
+  - If the cache is missing or stale (`>= 10%` or `>= 50` embedded notes changed, or model signature / Matryoshka dimension mismatch), triggers a deduplicated background recompute job (capped at `(physical_cores / 2).clamp(1, 4)` worker threads) and immediately returns the current cached snapshot (or `noteCount = 0` with `FLAG_COMPUTING = 1 << 1` set if no cache exists yet).
+  - Joins cached UUID-keyed coordinates with live `knowledge_notes` (`deleted = 0`) and `graph_node_degree`, so note/folder renames reflect immediately without invalidating cached coordinates.
+- Response: raw bytes (`tauri::ipc::Response`), no JSON envelope. Little-endian binary layout:
+  - Header, 48 bytes:
+    - `0..4`: magic `PRN1` (4 bytes)
+    - `4..8`: `formatVersion` `u32` = `1`
+    - `8..16`: `projectionVersion` `u64`
+    - `16..20`: `noteCount` `u32`
+    - `20..24`: `blockCount` `u32` (`0` when `includeBlocks` is `false`)
+    - `24..28`: `folderCount` `u32`
+    - `28..32`: `totalVaultNotes` `u32`
+    - `32..36`: `embeddedNoteCount` `u32`
+    - `36..40`: `flags` `u32`
+    - `40..44`: `matryoshkaDim` `u32` (`128` or `256`, default `256`)
+    - `44..48`: `computedAtSec` `u32` (Unix seconds, `0` if never computed)
+  - `flags` bits:
+    - bit 0 (`1 << 0`): `cachedReady`
+    - bit 1 (`1 << 1`): `computing`
+    - bit 2 (`1 << 2`): `stale`
+    - bit 3 (`1 << 3`): `geometricFallback` (true when `< 16` embedded notes)
+    - bit 4 (`1 << 4`): `gemmaAvailable` (true when at least one current EmbeddingGemma vector exists in the vault)
+  - Sections (all naturally 4-byte aligned, in order):
+    - `noteXYZ`: `f32[noteCount * 3]` (interleaved `x, y, z` normalized to `[-1, 1]`)
+    - `noteFolderIdx`: `u32[noteCount]` (`0..folderCount`)
+    - `noteFolderHash`: `u32[folderCount]` (FNV-1a 32-bit hash of normalized folder path)
+    - `noteTimestampSec`: `u32[noteCount]` (Unix seconds: `mtime_ns / 1_000_000_000`, fallback `updated_at`)
+    - `noteDegree`: `u32[noteCount]` (from `graph_node_degree`, `0` if absent)
+    - `blockParentIdx`: `u32[blockCount]` (`0..noteCount`)
+    - `blockDeltaXYZ`: `f32[blockCount * 3]` (interleaved `dx, dy, dz` local semantic satellite offset relative to parent note)
+  - Flag constants: `FLAG_CACHED_READY = 1 << 0`, `FLAG_COMPUTING = 1 << 1`, `FLAG_STALE = 1 << 2`, `FLAG_GEOMETRIC_FALLBACK = 1 << 3`, `FLAG_GEMMA_AVAILABLE = 1 << 4`.
+  - Node index is the position in the arrays and is only valid for that vault and `projectionVersion`. No strings are included.
+- Errors: `VAULT_CHANGED: …` (no vault open), `STORAGE_ERROR: …`.
+- TypeScript: `getNeuralProjectionBinary(includeBlocks?: boolean): Promise<ArrayBuffer>`; parse with `parseNeuralBinary` from `src/services/neuralBinary.ts`.
+
+```ts
+interface GetNeuralProjectionBinaryRequest {
+  includeBlocks?: boolean | null;
+}
+
+interface ParsedNeuralBinary {
+  formatVersion: number;
+  projectionVersion: number;
+  noteCount: number;
+  blockCount: number;
+  folderCount: number;
+  totalVaultNotes: number;
+  embeddedNoteCount: number;
+  flags: number;
+  matryoshkaDim: number;
+  computedAtSec: number;
+  noteXYZ: Float32Array;
+  noteFolderIdx: Uint32Array;
+  noteFolderHash: Uint32Array;
+  noteTimestampSec: Uint32Array;
+  noteDegree: Uint32Array;
+  blockParentIdx: Uint32Array;
+  blockDeltaXYZ: Float32Array;
+}
+```
+
+### get_neural_folders
+
+- Status: planned
+- Rust: `async fn get_neural_folders(app: AppHandle, projection_version: u64, active_note_path: Option<String>) -> Result<NeuralFoldersPayload, String>`
+- Request (flat Tauri arguments: `invoke('get_neural_folders', { projectionVersion, activeNotePath })`):
+
+```json
+{
+  "projectionVersion": 42,
+  "activeNotePath": "/vault/Research/Methods.md"
+}
+```
+
+- `projectionVersion`: `projectionVersion` read from the loaded neural binary header.
+- `activeNotePath`: optional active note path (normalized absolute or vault-relative); omitted or `null` means no active note.
+- Response (`NeuralFoldersPayload`, `camelCase`):
+
+```json
+{
+  "stale": false,
+  "projectionVersion": 42,
+  "activeNoteIndex": 7,
+  "folders": [
+    {
+      "index": 0,
+      "path": "Research",
+      "name": "Research",
+      "count": 12
+    }
+  ]
+}
+```
+
+- Behavior: returns `{ "stale": true, "projectionVersion": currentVersion, "activeNoteIndex": null, "folders": [] }` when `projectionVersion` no longer matches the active in-memory snapshot for this vault; callers reload with `get_neural_projection_binary`.
+- `projectionVersion`: the active in-memory snapshot version; equals the requested version when `stale` is `false`.
+- `activeNoteIndex`: index into the binary note arrays for `activeNotePath`, or `null` when no active note is supplied or it is not present in the snapshot.
+- `folders[].index`: index into `noteFolderHash` / `noteFolderIdx` (`0..folderCount`).
+- `folders[].path`: normalized folder path (matching the path used for `noteFolderHash`).
+- `folders[].name`: folder display name.
+- `folders[].count`: number of notes in the folder.
+- Errors: `VAULT_CHANGED: …` (no vault open), `STORAGE_ERROR: …`.
+- TypeScript: `getNeuralFolders(projectionVersion: number, activeNotePath?: string | null): Promise<NeuralFoldersPayload>`
+
+```ts
+interface NeuralFolderEntry {
+  index: number;
+  path: string;
+  name: string;
+  count: number;
+}
+
+interface NeuralFoldersPayload {
+  stale: boolean;
+  projectionVersion: number;
+  activeNoteIndex: number | null;
+  folders: NeuralFolderEntry[];
+}
+```
+
+### get_neural_hover_meta
+
+- Status: planned
+- Rust: `async fn get_neural_hover_meta(app: AppHandle, projection_version: u64, kind: String, indices: Vec<u32>) -> Result<NeuralHoverMetaPayload, String>`
+- Request (flat Tauri arguments: `invoke('get_neural_hover_meta', { projectionVersion, kind, indices })`):
+
+```json
+{
+  "projectionVersion": 42,
+  "kind": "note",
+  "indices": [7, 12]
+}
+```
+
+- `kind`: `"note" | "block"`; any other value returns `INVALID_INPUT: …`.
+- `indices`: note or block indices from the binary; at most `64` items. Larger requests fail with `INVALID_INPUT: indices must contain at most 64 items`.
+- Response (`NeuralHoverMetaPayload`, `camelCase`):
+
+```json
+{
+  "stale": false,
+  "items": [
+    {
+      "index": 7,
+      "kind": "note",
+      "notePath": "/vault/Research/Methods.md",
+      "title": "Methods",
+      "folder": "Research",
+      "updatedAtSec": 1798853974,
+      "blockHeading": null,
+      "blockAnchor": null,
+      "blockLine": null
+    },
+    {
+      "index": 2,
+      "kind": "block",
+      "notePath": "/vault/Research/Methods.md",
+      "title": "Methods",
+      "folder": "Research",
+      "updatedAtSec": 1798853974,
+      "blockHeading": "Methods > Procedure",
+      "blockAnchor": "procedure",
+      "blockLine": 42
+    }
+  ]
+}
+```
+
+- `stale`: `true` with empty `items` when `projectionVersion` no longer matches the active in-memory snapshot for this vault.
+- `items[]`: resolved hover metadata for the requested indices; unresolvable or out-of-range indices are omitted.
+- `blockHeading`, `blockAnchor`, `blockLine`: populated only for `kind: "block"` entries, otherwise `null`.
+- **Privacy invariant**: NEVER selects or returns note body text or block body text (`knowledge_blocks.text` and `block_embeddings.text` are never queried).
+- Errors: `INVALID_INPUT: …`, `VAULT_CHANGED: …`, `STORAGE_ERROR: …`.
+- TypeScript: `getNeuralHoverMeta(projectionVersion: number, kind: 'note' | 'block', indices: number[]): Promise<NeuralHoverMetaPayload>`
+
+```ts
+interface NeuralHoverMetaItem {
+  index: number;
+  kind: 'note' | 'block';
+  notePath: string;
+  title: string;
+  folder: string;
+  updatedAtSec: number;
+  blockHeading: string | null;
+  blockAnchor: string | null;
+  blockLine: number | null;
+}
+
+interface NeuralHoverMetaPayload {
+  stale: boolean;
+  items: NeuralHoverMetaItem[];
+}
+```
+
+### get_neural_projection_status / recompute_neural_projection
+
+- Status: planned
+- Rust:
+  - `async fn get_neural_projection_status(app: AppHandle) -> Result<NeuralProjectionStatus, String>`
+  - `async fn recompute_neural_projection(app: AppHandle, matryoshka_dim: Option<u32>) -> Result<NeuralProjectionStatus, String>`
+- Request:
+  - `get_neural_projection_status`: none (`invoke('get_neural_projection_status')`)
+  - `recompute_neural_projection` (flat Tauri arguments: `invoke('recompute_neural_projection', { matryoshkaDim })`):
+
+```json
+{
+  "matryoshkaDim": 256
+}
+```
+
+- `matryoshkaDim`: optional; accepts `128` or `256` and defaults to `256` when omitted or `null`. Any other value returns `INVALID_INPUT: matryoshkaDim must be 128 or 256`.
+- `recompute_neural_projection` starts or joins a deduplicated background recompute at the requested dimension and returns the current status snapshot (`state: "computing"` while the job runs).
+- Response (`NeuralProjectionStatus`, `camelCase`):
+
+```json
+{
+  "state": "ready",
+  "projectionVersion": 42,
+  "layoutKind": "umap",
+  "matryoshkaDim": 256,
+  "modelSignature": "embeddinggemma-300m:v3-chunk-avg",
+  "embeddedNotes": 1200,
+  "embeddedBlocks": 8400,
+  "totalVaultNotes": 1250,
+  "computedAtSec": 1798853974,
+  "stale": false,
+  "progress": 1.0,
+  "message": null
+}
+```
+
+- `state`: `"idle" | "ready" | "computing" | "empty" | "error"`.
+- `projectionVersion`: active (or in-progress) projection version for this vault.
+- `layoutKind`: `"umap" | "geometric_fallback" | "none"`.
+- `matryoshkaDim`: `128` or `256`.
+- `modelSignature`: EmbeddingGemma model signature (`embeddinggemma-300m:v3-chunk-avg`).
+- `embeddedNotes` / `embeddedBlocks`: counts of current EmbeddingGemma vectors available for projection.
+- `totalVaultNotes`: live count of non-deleted vault notes (`knowledge_notes.deleted = 0`).
+- `computedAtSec`: Unix seconds when the cached coordinates were computed; `0` if never computed.
+- `stale`: `true` when the cached snapshot is stale under the same criteria as `get_neural_projection_binary`.
+- `progress`: `0..=1` progress of the active or last recompute job.
+- `message`: `null` unless `state` is `"error"`, in which case a human-readable explanation.
+- Errors: `INVALID_INPUT: …`, `VAULT_CHANGED: …`, `STORAGE_ERROR: …`.
+- TypeScript: `getNeuralProjectionStatus(): Promise<NeuralProjectionStatus>`; `recomputeNeuralProjection(matryoshkaDim?: number): Promise<NeuralProjectionStatus>`
+
+```ts
+interface NeuralProjectionStatus {
+  state: 'idle' | 'ready' | 'computing' | 'empty' | 'error';
+  projectionVersion: number;
+  layoutKind: 'umap' | 'geometric_fallback' | 'none';
+  matryoshkaDim: number;
+  modelSignature: string;
+  embeddedNotes: number;
+  embeddedBlocks: number;
+  totalVaultNotes: number;
+  computedAtSec: number;
+  stale: boolean;
+  progress: number;
+  message: string | null;
+}
+```
+
+### neural-projection-progress
+
+- Emitted by: Neural projection background recompute jobs (cache miss/staleness from `get_neural_projection_binary`, `recompute_neural_projection`).
+- Channel: `neural-projection-progress`
+- Payload (`camelCase`):
+
+```json
+{
+  "vaultPath": "C:/Vault",
+  "state": "computing",
+  "projectionVersion": 42,
+  "layoutKind": "umap",
+  "embeddedNotes": 1200,
+  "totalVaultNotes": 1250,
+  "progress": 0.35,
+  "message": null
+}
+```
+
+- `vaultPath`: active vault path, normalized without Windows `\\?\` verbatim prefixes.
+- `state`: `"computing" | "ready" | "error"`.
+- `projectionVersion`: projection version being computed or reported.
+- `layoutKind`: `"umap" | "geometric_fallback" | "none"`.
+- `embeddedNotes`: count of current EmbeddingGemma-embedded notes included in the projection.
+- `totalVaultNotes`: live count of non-deleted vault notes.
+- `progress`: `0..=1`; starts at `0.0`, advances through the k-NN, UMAP, and block phases, and reaches `1.0` on completion.
+- `message`: `null` unless `state` is `"error"`, in which case a human-readable failure message.
+- Emitted at start (`progress: 0.0`), k-NN/UMAP/block phases, completion (`state: "ready", progress: 1.0`), or failure (`state: "error"`). Emission is best-effort telemetry; command responses remain authoritative.
+- TypeScript: `listen<NeuralProjectionProgressEvent>('neural-projection-progress', ...)`
+
+```ts
+interface NeuralProjectionProgressEvent {
+  vaultPath: string;
+  state: 'computing' | 'ready' | 'error';
+  projectionVersion: number;
+  layoutKind: 'umap' | 'geometric_fallback' | 'none';
+  embeddedNotes: number;
+  totalVaultNotes: number;
+  progress: number;
+  message: string | null;
+}
+```
+
+### Neural projection SQLite cache schema and invariants
+
+The Neural View adds three additive SQLite cache tables to the vault index database, created by idempotent `CREATE TABLE IF NOT EXISTS` migrations. They are UUID-keyed (no paths) and declare **no `FOREIGN KEY` constraints**:
+
+- `neural_projection_meta`: one metadata row per vault (`vault_id` primary key) storing `projection_version`, `model_signature`, `matryoshka_dim`, `layout_kind`, `embedded_notes`, `embedded_blocks`, and `computed_at`.
+- `neural_note_coords`: cached coordinates keyed by `(vault_id, note_id)`, where `note_id` is the stable note UUID from `knowledge_notes.id`; stores `x`, `y`, `z` (`f32` / `REAL`) normalized to `[-1, 1]`.
+- `neural_block_coords`: cached satellite offsets keyed by `(vault_id, block_id)`, where `block_id` is the stable block UUID from `knowledge_blocks.id` and `note_id` is the parent note UUID; stores `dx`, `dy`, `dz` (`f32` / `REAL`) relative to the parent note.
+
+Invariants:
+
+- Coordinate rows are keyed only by stable UUIDs, never by filesystem path or folder path. `relocate_vault_entry` and `purge.rs` perform no cascading updates or deletes against these tables because there are no foreign keys, keeping relocation and purge fast; note/folder renames do not invalidate cached coordinates.
+- Reads join cached UUID rows to live `knowledge_notes` (`deleted = 0`), `knowledge_blocks` (`deleted = 0`), and `graph_node_degree` at request time, so renames, folder moves, and link-degree changes are reflected immediately without recomputing coordinates. Rows for deleted notes or blocks are never returned and are cleaned up lazily on recompute.
+- Coordinates are populated only from current EmbeddingGemma vectors matching `embeddinggemma-300m:v3-chunk-avg` at the recorded `matryoshka_dim` (`128` or `256`). Legacy BGE fallback vectors and any row with a different model signature are ignored and treated as cache miss/stale.
+- No cache table contains note or block body text; only numeric coordinates, offsets, and projection metadata are persisted.
