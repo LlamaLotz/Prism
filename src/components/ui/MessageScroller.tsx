@@ -85,12 +85,70 @@ export type MessageScrollerViewportProps = ComponentProps<
  */
 export function MessageScrollerViewport({
   className = '',
+  onWheel,
+  onScroll,
+  onPointerDown,
   ...props
 }: MessageScrollerViewportProps) {
+  const lastScrollTopRef = useRef(0);
+  const syntheticIntentRef = useRef(false);
+
+  // Native scrollbar drags and programmatic scrolls bypass the primitive's
+  // wheel/touch/key intent listeners. Feed a synthetic wheel through its
+  // onWheel handler when the reader scrolls up during autoscroll so the mode
+  // leaves "following-bottom" instead of masking the jump button.
+  const emitUserScrollIntent = useCallback((el: HTMLDivElement) => {
+    if (syntheticIntentRef.current) return;
+    syntheticIntentRef.current = true;
+    try {
+      el.dispatchEvent(
+        new WheelEvent('wheel', { deltaY: -1, bubbles: true, cancelable: false }),
+      );
+    } finally {
+      syntheticIntentRef.current = false;
+    }
+  }, []);
+
+  const handleWheel: NonNullable<MessageScrollerViewportProps['onWheel']> = (event) => {
+    if (syntheticIntentRef.current) return;
+    onWheel?.(event);
+  };
+
+  const handlePointerDown: NonNullable<MessageScrollerViewportProps['onPointerDown']> = (event) => {
+    onPointerDown?.(event);
+    const el = event.currentTarget;
+    if (event.target !== el) return;
+    const native = event.nativeEvent;
+    if (native.offsetX >= el.clientWidth || native.offsetY >= el.clientHeight) {
+      emitUserScrollIntent(el);
+    }
+  };
+
+  const handleScroll: NonNullable<MessageScrollerViewportProps['onScroll']> = (event) => {
+    onScroll?.(event);
+    const el = event.currentTarget;
+    const top = el.scrollTop;
+    const previous = lastScrollTopRef.current;
+    if (
+      el.hasAttribute('data-autoscrolling') &&
+      top < previous - 1 &&
+      el.scrollHeight - top - el.clientHeight > 12
+    ) {
+      emitUserScrollIntent(el);
+      requestAnimationFrame(() => {
+        el.dispatchEvent(new Event('scroll'));
+      });
+    }
+    lastScrollTopRef.current = top;
+  };
+
   return (
     <MessageScrollerPrimitive.Viewport
       data-slot="message-scroller-viewport"
       className={`message-scroller__viewport ${className}`.trim()}
+      onWheel={handleWheel}
+      onScroll={handleScroll}
+      onPointerDown={handlePointerDown}
       {...props}
     />
   );
